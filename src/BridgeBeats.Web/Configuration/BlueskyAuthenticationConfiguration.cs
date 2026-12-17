@@ -101,7 +101,7 @@ internal static class BlueskyAuthenticationConfiguration {
                 options.IdentityStore = new BridgeBeatsIdentityStore( settings.IdentityConnectionString, httpContextAccessor, loggerFactory );
                 options.CorrelationStateCache = new SqliteCorrelationStateCache( settings.IdentityConnectionString, loggerFactory: loggerFactory );
             } );
-        // SDK v8 registers its concrete handler through AddBluesky. Our handler must run before
+        // SDK v9 registers its concrete handler through AddBluesky. Our handler must run before
         // SDK cookie reads so a stale reference cannot revoke a newer DID session.
         _ = services.PostConfigure<AuthenticationOptions>( options =>
             options.SchemeMap[BlueskyAuthenticationDefaults.AuthenticationScheme].HandlerType = typeof( BridgeBeatsBlueskyAuthenticationHandler ) );

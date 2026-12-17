@@ -127,7 +127,9 @@ public partial class ATProtoStorageService(
             }
 
             string recordUri = createResult.Result.Uri.ToString( );
-            await CacheRecordCidAsync( recordUri, createResult.Result.Cid.ToString( ), cancellationToken );
+            if (createResult.Result.Cid is { } createdCid) {
+                await CacheRecordCidAsync( recordUri, createdCid.ToString( ), cancellationToken );
+            }
             if (logger.IsEnabled( LogLevel.Information )) {
                 LogCreatedRecord( logger, recordUri );
             }

@@ -4,50 +4,48 @@
     "net11.0": {
       "idunno.AtProto": {
         "type": "Direct",
-        "requested": "[8.0.0, 8.0.0]",
-        "resolved": "8.0.0",
-        "contentHash": "CyXSLf43r0lDEpUWIA+ffbHcDzvQNErsOQw8EOE23ryE3HH5C/eiAKPXZI2WaXUhPpHU3vLSkr+lSYptU2aEbQ==",
+        "requested": "[9.0.2, 9.0.2]",
+        "resolved": "9.0.2",
+        "contentHash": "kmQCLXXGMjTL+GCtri7NCw1j0uQnw7FTArz8v0tppxwns6AUseVaO+yRSa5v23h6Z+FfFvnsBwtlYqD1U6OMWQ==",
         "dependencies": {
+          "Blake3.Managed": "1.10.0",
           "DnsClient": "1.8.0",
           "Duende.IdentityModel.OidcClient": "7.1.1",
           "Duende.IdentityModel.OidcClient.Extensions": "7.1.1",
-          "Microsoft.AspNetCore.WebUtilities": "10.0.0",
+          "Microsoft.AspNetCore.WebUtilities": "10.0.15",
+          "Microsoft.Bcl.Cryptography": "10.0.16",
           "Microsoft.Extensions.Caching.Memory": "10.0.0",
           "Microsoft.Extensions.DependencyInjection": "10.0.0",
           "Microsoft.Extensions.Http": "10.0.0",
           "Microsoft.Extensions.Logging": "10.0.0",
           "Microsoft.IdentityModel.JsonWebTokens": "8.23.0",
-          "OpenTelemetry.Extensions.Hosting": "1.17.0",
+          "OpenTelemetry.Extensions.Hosting": "1.20.1",
           "SimpleBase": "5.6.4",
-          "System.Formats.Cbor": "10.0.13",
-          "ZstdSharp.Port": "0.8.8",
-          "idunno.AtProto.Types": "8.0.0",
+          "System.Formats.Cbor": "10.0.16",
+          "ZstdSharp.Port": "0.9.1",
+          "idunno.AtProto.Types": "9.0.2",
           "idunno.Security.Ssrf": "5.4.0"
         }
       },
       "idunno.Bluesky": {
         "type": "Direct",
-        "requested": "[8.0.0, 8.0.0]",
-        "resolved": "8.0.0",
-        "contentHash": "TjZCWvwmbkAA/JMk176sHUaQPNccGAxZLa1DEOcwf1ul6dOtyRp9BHkdvCMNW3gw5f+sB3YAwLLq9jYQNsig7w==",
+        "requested": "[9.0.2, 9.0.2]",
+        "resolved": "9.0.2",
+        "contentHash": "shPo7lFw1SKcLMIFRcdeP/oIKSNt5FvLLNN31HVfICciSvGaxh1sB+3Bg4QKauNE/DSCkc5aGtqv8W9alz/J7w==",
         "dependencies": {
-          "idunno.AtProto": "8.0.0"
-        }
-      },
-      "Microsoft.AspNetCore.WebUtilities": {
-        "type": "Direct",
-        "requested": "[10.0.15, )",
-        "resolved": "10.0.15",
-        "contentHash": "lDIvpCk/2sQqf7WRF0C2gW1oOnLsCMey4c11LkUVHJNnqhm3gGlKRdAXPhAKDNbrzK3e5izfWvRwzWtKkG2GCw==",
-        "dependencies": {
-          "Microsoft.Net.Http.Headers": "10.0.15"
+          "idunno.AtProto": "9.0.2"
         }
       },
       "System.Formats.Cbor": {
         "type": "Direct",
-        "requested": "[10.0.15, )",
-        "resolved": "10.0.15",
-        "contentHash": "8EBB814RXFnm/Klsuil8A6r+n6zvz4L/rQ1ROamxDZDt8lIjUl0tbSGlsYzea1jr/4V3Q6TNQbWfU/C8tjwPDQ=="
+        "requested": "[11.0.1, )",
+        "resolved": "11.0.1",
+        "contentHash": "8trLF3kGan4H65o4+Rim1nRKZ7G8asrujlhzaJHtPBsbNYhgZH90c+UvimY7ctoMcXxnc/AjPzc0RB7qortkfA=="
+      },
+      "Blake3.Managed": {
+        "type": "Transitive",
+        "resolved": "1.10.0",
+        "contentHash": "iwTld+2IsLcp7yQ4wWNlI3Zv01XcvwuqdyPDjYjIATyoYhXuB2fwV61QDRlPqpLdzPn7ux77HJ0UxmhxyZRpKg=="
       },
       "DnsClient": {
         "type": "Transitive",
@@ -78,8 +76,8 @@
       },
       "idunno.AtProto.Types": {
         "type": "Transitive",
-        "resolved": "8.0.0",
-        "contentHash": "uR9co13tOw4abhoY37IQ7DcV+FdgfqAQcFBa8FjnieL6L2qHHdw/o6mBn5bOE/8jpDqc3eImW7O9f+5PHANPWg==",
+        "resolved": "9.0.2",
+        "contentHash": "X1KOO9q0pCta0r5NESe82AXYVIdWc5WDw3mp46lj6Rsdwf3DRSmgPuFMSNC9ipFEMqlPnm3RP/BdjCpjBW7vGQ==",
         "dependencies": {
           "SimpleBase": "5.6.4"
         }
@@ -93,10 +91,18 @@
           "OpenTelemetry.Extensions.Hosting": "1.16.0"
         }
       },
+      "Microsoft.AspNetCore.WebUtilities": {
+        "type": "Transitive",
+        "resolved": "10.0.15",
+        "contentHash": "lDIvpCk/2sQqf7WRF0C2gW1oOnLsCMey4c11LkUVHJNnqhm3gGlKRdAXPhAKDNbrzK3e5izfWvRwzWtKkG2GCw==",
+        "dependencies": {
+          "Microsoft.Net.Http.Headers": "10.0.15"
+        }
+      },
       "Microsoft.Bcl.Cryptography": {
         "type": "Transitive",
-        "resolved": "10.0.2",
-        "contentHash": "LG9Yll3B5aNpxv0+D47g6LiOiKBIlodhcHdQwcYzo8VeexFLGqx5ymetmA2aBRyo9cCcWsQWrFsdbsr8LvmWDw=="
+        "resolved": "10.0.16",
+        "contentHash": "RwBTKBhOWE9vu8iX9RQPoEooRSaBwGdQMK+fRRjzan21cmjstnitC5d31xmxzdtXnpxXSFVhw1GZFOIo7NTHkA=="
       },
       "Microsoft.Extensions.Caching.Memory": {
         "type": "Transitive",
@@ -211,33 +217,33 @@
       },
       "OpenTelemetry": {
         "type": "Transitive",
-        "resolved": "1.17.0",
-        "contentHash": "rMLOTftlMlTm7+MSrvXDHnJRjVkROFNKXHZrYjOsX+LankaFG7QSflx7qRRGjoqZoirohnxmJQ7GEb9occO4Gg==",
+        "resolved": "1.20.1",
+        "contentHash": "+XDw3fYbiv1a40aFnDJSQleeuUJciXuhoIA19XmcGhT47Hy/xZRqk8NCjHUDKrg72Ixjthicecp8ygBDNeH/Jw==",
         "dependencies": {
           "Microsoft.Extensions.Configuration.EnvironmentVariables": "10.0.0",
           "Microsoft.Extensions.Logging.Configuration": "10.0.0",
-          "OpenTelemetry.Api.ProviderBuilderExtensions": "1.17.0"
+          "OpenTelemetry.Api.ProviderBuilderExtensions": "1.20.1"
         }
       },
       "OpenTelemetry.Api": {
         "type": "Transitive",
-        "resolved": "1.17.0",
-        "contentHash": "mSBxzomZgHIJu9CyVNqyDu/n2JHEtqVgfcCD1Br0cV5iLYogjZOMqhlVLt99PEp+0KGBNUR3GXgeOdN2GR3F9g=="
+        "resolved": "1.20.1",
+        "contentHash": "QO9hlwadOdJGR4vDpJyDnl9B62v7epIBSTIHUA4C+bCtrRaB4TWmYSnu3QVOIe7caH8dt7NaHRei6zebESJJyw=="
       },
       "OpenTelemetry.Api.ProviderBuilderExtensions": {
         "type": "Transitive",
-        "resolved": "1.17.0",
-        "contentHash": "Xgc3Qf9B9TFMFpx6exTdGqMWuYIT2miNzkdMPutVvT9YuMFaEovXWke1Gb6z8NxYaQbbGF38vYLuSg1JCeui5Q==",
+        "resolved": "1.20.1",
+        "contentHash": "eDzDY/jTBqRytkYECmVKF7ZP5sKmCIqv1SSnA5BSWltIIvc3931TOMRyCW1qCGNIgmtldtJhISnsmFNxOCfauQ==",
         "dependencies": {
-          "OpenTelemetry.Api": "1.17.0"
+          "OpenTelemetry.Api": "1.20.1"
         }
       },
       "OpenTelemetry.Extensions.Hosting": {
         "type": "Transitive",
-        "resolved": "1.17.0",
-        "contentHash": "t1OwL/4qgboGMobYVT+UV5zgWnFqCp4Pw8lcsmzh8m2K8PQsTKkyxrC32tqYTMYny3GOW4q5cltE3dTVzLmRew==",
+        "resolved": "1.20.1",
+        "contentHash": "wnoK07COxyQBR47QwP80SIO4cpD2xeF4PrBDYFXDMnhDLmOP4nN0Szy1wCBLo5UABU1I4xwWRGzZM0bFdCbRog==",
         "dependencies": {
-          "OpenTelemetry": "1.17.0"
+          "OpenTelemetry": "1.20.1"
         }
       },
       "SimpleBase": {
@@ -256,8 +262,8 @@
       },
       "ZstdSharp.Port": {
         "type": "Transitive",
-        "resolved": "0.8.8",
-        "contentHash": "UIDFkA5DC3en3tOJ3Mof11yBx9kUQLsaeo/oFdvN6Bbkr9E9+VCqfIadHci8cu+I51K2Sl7XYWVl2R/mA75NBQ=="
+        "resolved": "0.9.1",
+        "contentHash": "aPp8RlT857yr/2KcUs1VxeSGnsdyJVoUwxcQWl1EWlt540GJ7C8ufR+nRwUX/4M5DQScwL3FkcJxw0cE7UKrAg=="
       }
     }
   }

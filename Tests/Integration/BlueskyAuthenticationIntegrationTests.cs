@@ -1725,7 +1725,7 @@ public class BlueskyAuthenticationIntegrationTests {
 
     [TestMethod]
     public async Task Migration_SdkTablesMatchPinnedPackageSchema( ) {
-        Assert.AreEqual( new Version( 8, 0, 0, 0 ), typeof( SqliteIdentityStore ).Assembly.GetName( ).Version,
+        Assert.AreEqual( new Version( 9, 0, 0, 0 ), typeof( SqliteIdentityStore ).Assembly.GetName( ).Version,
             "A new SDK version needs an explicit schema and credential-store review." );
         string sdkSchema = await File.ReadAllTextAsync( Path.Combine( AppContext.BaseDirectory, "bluesky-sdk-schema.sql" ),
             TestContext.CancellationToken );
@@ -3113,7 +3113,9 @@ public class BlueskyAuthenticationIntegrationTests {
                     grant_types_supported = new[] { "authorization_code", "refresh_token" },
                     subject_types_supported = new[] { "public" },
                     id_token_signing_alg_values_supported = new[] { "ES256" },
+                    dpop_signing_alg_values_supported = new[] { "ES256" },
                     token_endpoint_auth_methods_supported = new[] { "private_key_jwt" },
+                    token_endpoint_auth_signing_alg_values_supported = new[] { "ES256" },
                     code_challenge_methods_supported = new[] { "S256" },
                     authorization_response_iss_parameter_supported = true
                 };

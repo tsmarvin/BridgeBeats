@@ -37,14 +37,14 @@ internal sealed class BridgeBeatsBlueskyAuthenticationHandler(
             return;
         }
 
-        // SDK v8 reads cookies from authentication, sign-in and sign-out, and can revoke before events run.
+        // SDK v9 reads cookies from authentication, sign-in and sign-out, and can revoke before events run.
         // Hide a rejected reference from all three paths without changing shared options or the request headers.
         Context.Items[s_rejectedCookie] = Options.Cookie.Name;
         Options.CookieManager.DeleteCookie( Context, Options.Cookie.Name!, Options.Cookie.Build( Context ) );
     }
 
     protected override Task HandleSignInAsync( ClaimsPrincipal user, AuthenticationProperties? properties ) {
-        // SDK v8 revokes the current DID before SigningIn runs. Preserve it until the new
+        // SDK v9 revokes the current DID before SigningIn runs. Preserve it until the new
         // account has passed our authority and lockout checks and its browser row is stored.
         Context.Items[s_rejectedCookie] = Options.Cookie.Name;
         CurrentUserDid = null;

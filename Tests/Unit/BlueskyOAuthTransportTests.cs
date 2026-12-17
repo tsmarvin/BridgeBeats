@@ -44,7 +44,7 @@ public class BlueskyOAuthTransportTests {
             }
             using BlueskyAgent agent = new( httpClientFactory: factory, options: options );
             OAuthClient client = agent.CreateOAuthClient( );
-            InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>( ( ) => client.BuildOAuth2LoginUri(
+            OAuthException exception = await Assert.ThrowsAsync<OAuthException>( ( ) => client.BuildOAuth2LoginUri(
                 service: new Uri( "https://pds.example" ),
                 authority: new Uri( serviceValue ),
                 returnUri: new Uri( "https://bridgebeats.example/account/atproto-callback" ),

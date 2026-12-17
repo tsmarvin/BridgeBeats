@@ -13,7 +13,7 @@ updates:
       aspire:
         patterns:
           - "Aspire.*"
-      # The authentication handler hooks SDK v8 cookie reads; review these packages together.
+      # The authentication handler hooks SDK v9 cookie reads; review these packages together.
       bluesky-oauth-sdk:
         patterns:
           - "idunno.Bluesky*"

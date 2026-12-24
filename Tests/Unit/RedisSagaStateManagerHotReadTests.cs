@@ -9,7 +9,10 @@ using StackExchange.Redis;
 
 namespace BridgeBeats.Tests.Unit;
 
-/// <summary>Guards the hot saga-read path against accidental token-adoption writes.</summary>
+/// <summary>
+/// Guards the hot saga-read path against accidental token-adoption writes, and the finalize-claim and
+/// write-generation fences against accidental TTL refreshes.
+/// </summary>
 [TestClass]
 public sealed class RedisSagaStateManagerHotReadTests {
     /// <summary>Existing token reads use hash reads only; listener-on/off operation count is stable.</summary>
@@ -79,6 +82,50 @@ public sealed class RedisSagaStateManagerHotReadTests {
         db.Verify( d => d.HashSetAsync(
             It.IsAny<RedisKey>( ), It.IsAny<RedisValue>( ), It.IsAny<RedisValue>( ),
             It.IsAny<When>( ), It.IsAny<CommandFlags>( ) ), Times.Never );
+    }
+
+    /// <summary>
+    /// Claiming or releasing finalization and advancing or resetting the write generation never refresh
+    /// the saga TTL, so a saga whose final or partial write keeps failing still expires instead of
+    /// being kept alive by its own retries.
+    /// </summary>
+    /// <returns>A task that completes when all four scripts have been inspected.</returns>
+    [TestMethod]
+    public async Task FinalizeAndWriteGenerationFences_DoNotRefreshSagaTtl( ) {
+        Mock<IConnectionMultiplexer> redis = new( );
+        Mock<IDatabase> db = new( );
+        List<string> scripts = [];
+        _ = redis.Setup( r => r.GetDatabase( It.IsAny<int>( ), It.IsAny<object>( ) ) ).Returns( db.Object );
+        _ = db.Setup( d => d.ScriptEvaluateAsync(
+                It.IsAny<string>( ), It.IsAny<RedisKey[]?>( ), It.IsAny<RedisValue[]?>( ), It.IsAny<CommandFlags>( ) ) )
+            .Callback<string, RedisKey[]?, RedisValue[]?, CommandFlags>( ( script, _, _, _ ) => scripts.Add( script ) )
+            .ReturnsAsync( (RedisResult)RedisResult.Create( (RedisValue)1 ) );
+
+        RedisSagaStateManager manager = new(
+            redis.Object,
+            Mock.Of<ILogger<RedisSagaStateManager>>( ),
+            Options.Create( new QueueSettings { JobExpirationMinutes = 60 } ) );
+
+        Assert.IsTrue( await manager.TryClaimFinalizeAsync(
+            "claimed-saga", "stable-token", TestContext.CancellationToken ) );
+        Assert.IsTrue( await manager.TryReleaseFinalizeClaimAsync(
+            "claimed-saga", "stable-token", TestContext.CancellationToken ) );
+        Assert.IsTrue( await manager.TryAdvanceWriteGenerationAsync(
+            "claimed-saga", 1, "stable-token", TestContext.CancellationToken ) );
+        Assert.IsTrue( await manager.TryResetWriteGenerationAsync(
+            "claimed-saga", 1, 0, "stable-token", TestContext.CancellationToken ) );
+
+        string[] operations = ["Claiming finalization", "Releasing the finalize claim",
+            "Advancing the write generation", "Resetting the write generation"];
+        Assert.HasCount( operations.Length, scripts );
+        for (int i = 0; i < operations.Length; i++) {
+            Assert.DoesNotContain( "expire", scripts[i], StringComparison.OrdinalIgnoreCase,
+                $"{operations[i]} must not refresh the saga TTL" );
+        }
+        db.Verify( d => d.KeyExpireAsync(
+            It.IsAny<RedisKey>( ), It.IsAny<TimeSpan?>( ), It.IsAny<CommandFlags>( ) ), Times.Never );
+        db.Verify( d => d.KeyExpireAsync(
+            It.IsAny<RedisKey>( ), It.IsAny<TimeSpan?>( ), It.IsAny<ExpireWhen>( ), It.IsAny<CommandFlags>( ) ), Times.Never );
     }
 
     /// <summary>MSTest context used for cancellation-aware read verification.</summary>

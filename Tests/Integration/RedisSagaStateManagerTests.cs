@@ -505,10 +505,15 @@ public class RedisSagaStateManagerTests {
         Assert.IsGreaterThan( TimeSpan.FromMinutes( 50 ), afterFlag.Value );
     }
 
-    /// <summary>Marker, claim-release, and generation-reset writes all renew the core saga TTL.</summary>
+    /// <summary>
+    /// The secondaries marker renews the core saga TTL. Finalize claim/release and write-generation
+    /// advance/reset only fence an attempt, so they leave the remaining TTL untouched and a saga whose
+    /// writes keep failing still expires.
+    /// </summary>
+    /// <returns>A task that completes when the TTL has been checked after every mutation.</returns>
     [TestMethod]
     [Timeout( 30000, CooperativeCancellation = true )]
-    public async Task GuardedControlMutations_RefreshSagaTtl( ) {
+    public async Task GuardedControlMutations_OnlySecondariesMarkerRefreshesSagaTtl( ) {
         const string SagaId = "guarded-control-ttl-refresh";
         LookupSagaState saga = await _sagaManager.GetOrCreateAsync(
             SagaId, "isrc:CONTROLTTL001", LookupRequestType.IsrcLookup, "CONTROLTTL001",
@@ -522,25 +527,42 @@ public class RedisSagaStateManagerTests {
             SagaId, token, TestContext.CancellationToken ) );
         await AssertTtlRenewedAsync( db, key );
 
+        // Shorten the TTL again before each fence so every mutation is checked on its own.
+        _ = await db.KeyExpireAsync( key, TimeSpan.FromSeconds( 2 ) );
         Assert.IsTrue( await _sagaManager.TryClaimFinalizeAsync(
             SagaId, token, TestContext.CancellationToken ) );
+        await AssertTtlNotRenewedAsync( db, key );
+
         _ = await db.KeyExpireAsync( key, TimeSpan.FromSeconds( 2 ) );
         Assert.IsTrue( await _sagaManager.TryReleaseFinalizeClaimAsync(
             SagaId, token, TestContext.CancellationToken ) );
-        await AssertTtlRenewedAsync( db, key );
+        await AssertTtlNotRenewedAsync( db, key );
 
+        _ = await db.KeyExpireAsync( key, TimeSpan.FromSeconds( 2 ) );
         Assert.IsTrue( await _sagaManager.TryAdvanceWriteGenerationAsync(
             SagaId, 1, token, TestContext.CancellationToken ) );
+        await AssertTtlNotRenewedAsync( db, key );
+
         _ = await db.KeyExpireAsync( key, TimeSpan.FromSeconds( 2 ) );
         Assert.IsTrue( await _sagaManager.TryResetWriteGenerationAsync(
             SagaId, 1, 0, token, TestContext.CancellationToken ) );
-        await AssertTtlRenewedAsync( db, key );
+        await AssertTtlNotRenewedAsync( db, key );
     }
 
     private static async Task AssertTtlRenewedAsync( IDatabase db, string key ) {
         TimeSpan? ttl = await db.KeyTimeToLiveAsync( key );
         Assert.IsNotNull( ttl );
         Assert.IsGreaterThan( TimeSpan.FromMinutes( 50 ), ttl.Value );
+    }
+
+    /// <summary>Asserts that a key still carries the shortened two-second TTL set by the test.</summary>
+    /// <param name="db">The Redis database holding the key.</param>
+    /// <param name="key">The saga key to inspect.</param>
+    /// <returns>A task that completes when the TTL has been checked.</returns>
+    private static async Task AssertTtlNotRenewedAsync( IDatabase db, string key ) {
+        TimeSpan? ttl = await db.KeyTimeToLiveAsync( key );
+        Assert.IsNotNull( ttl );
+        Assert.IsLessThanOrEqualTo( TimeSpan.FromSeconds( 2 ), ttl.Value );
     }
 
     /// <summary>

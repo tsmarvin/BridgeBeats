@@ -20,11 +20,13 @@ namespace BridgeBeats.Core.Infrastructure.Queue;
 /// <remarks>
 /// A saga's core fields live in hash <c>saga:{sagaId}</c>; each provider's progress lives in
 /// <c>saga:{sagaId}:provider:{provider}</c>; sagas awaiting finalization are tracked in the set
-/// <c>saga:pending</c>. Every write refreshes the saga's TTL to the configured job-expiration
-/// window, so a stalled saga self-expires and can be retried. Saga completeness is not stored: it
-/// is computed from the per-provider hashes at read time, so a saga reads as complete when all of
-/// its initialized providers report complete. Redis here is transport and working state, not the
-/// system of record — final results live in the ATProto PDS, referenced by the URIs stored here.
+/// <c>saga:pending</c>. Writes that record progress refresh the saga's TTL to the configured
+/// job-expiration window, so a stalled saga self-expires and can be retried. Claiming or releasing
+/// finalization and advancing or resetting the write generation do not refresh it, so repeated failed
+/// writes cannot keep a saga alive. Saga completeness is not stored: it is computed from the
+/// per-provider hashes at read time, so a saga reads as complete when all of its initialized
+/// providers report complete. Redis here is transport and working state, not the system of record —
+/// final results live in the ATProto PDS, referenced by the URIs stored here.
 /// </remarks>
 public sealed partial class RedisSagaStateManager(
     IConnectionMultiplexer redis,
@@ -104,14 +106,18 @@ public sealed partial class RedisSagaStateManager(
     private const string TokenGuardedDeleteScript =
         "if redis.call('exists', KEYS[1]) == 0 or redis.call('hget', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end; " +
         "for i = 1, #KEYS - 1 do redis.call('del', KEYS[i]) end; redis.call('srem', KEYS[#KEYS], ARGV[3]); return 1";
+    // Finalize claim/release and write-generation advance/reset deliberately leave the TTL alone: they
+    // fence an attempt that has not stored anything yet. Active sagas already refresh it on provider
+    // updates (TryUpdateProviderStateAsync) and once a write is durable (TrySetPartialResultUriAsync,
+    // TrySetFinalResultUriAsync); refreshing it here too would make a saga stuck on repeated write
+    // failures immortal instead of letting it expire after JobExpirationMinutes.
     private const string TokenGuardedReleaseScript =
         "if redis.call('exists', KEYS[1]) == 0 or redis.call('hget', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end; " +
-        "local removed = redis.call('hdel', KEYS[1], ARGV[3]); redis.call('hdel', KEYS[1], ARGV[4]); " +
-        "if removed == 1 then redis.call('expire', KEYS[1], tonumber(ARGV[5])) end; return removed";
+        "local removed = redis.call('hdel', KEYS[1], ARGV[3]); redis.call('hdel', KEYS[1], ARGV[4]); return removed";
     private const string TokenGuardedResetScript =
         "if redis.call('exists', KEYS[1]) == 0 or redis.call('hget', KEYS[1], ARGV[4]) ~= ARGV[5] then return 0 end; " +
         "local cur = tonumber(redis.call('hget', KEYS[1], ARGV[1]) or '0'); if cur == tonumber(ARGV[2]) then " +
-        "redis.call('hset', KEYS[1], ARGV[1], ARGV[3]); redis.call('expire', KEYS[1], tonumber(ARGV[6])); return 1 end; return 0";
+        "redis.call('hset', KEYS[1], ARGV[1], ARGV[3]); return 1 end; return 0";
     private const string CreateSagaScript =
         "if redis.call('exists', KEYS[1]) == 1 then " +
         "if ARGV[6] ~= '' and redis.call('hexists', KEYS[1], 'originPriority') == 0 then redis.call('hset', KEYS[1], 'originPriority', ARGV[6]) end; " +
@@ -488,15 +494,14 @@ public sealed partial class RedisSagaStateManager(
         cancellationToken.ThrowIfCancellationRequested( );
         string key = GetSagaKey( sagaId );
         IDatabase db = _redis.GetDatabase( );
-        TimeSpan ttl = TimeSpan.FromMinutes( _settings.JobExpirationMinutes );
+        // No TTL refresh here; see TokenGuardedReleaseScript for why.
         RedisResult claimResult = await db.ScriptEvaluateAsync(
             "if redis.call('exists', KEYS[1]) == 0 then return 0 end; " +
             "local current = redis.call('hget', KEYS[1], ARGV[1]); if not current or current == '' or current ~= ARGV[2] then return 0 end; " +
             "if redis.call('hexists', KEYS[1], ARGV[3]) == 1 then return 0 end; " +
-            "redis.call('hset', KEYS[1], ARGV[3], 'True'); redis.call('hset', KEYS[1], ARGV[4], ARGV[5]); " +
-            "redis.call('expire', KEYS[1], ARGV[6]); return 1",
+            "redis.call('hset', KEYS[1], ARGV[3], 'True'); redis.call('hset', KEYS[1], ARGV[4], ARGV[5]); return 1",
             [key], [FieldInstanceToken, token, FieldFinalizeClaimed, FieldFinalizeClaimedAt,
-                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), (long)ttl.TotalSeconds]);
+                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds( )] );
         bool acquired = (int)claimResult == 1;
 
         LogFinalizeClaimMarker( _logger, sagaId, acquired );
@@ -508,11 +513,10 @@ public sealed partial class RedisSagaStateManager(
     public async Task<bool> TryReleaseFinalizeClaimAsync( string sagaId, string expectedInstanceToken, CancellationToken cancellationToken = default ) {
         ArgumentException.ThrowIfNullOrWhiteSpace( sagaId );
         ArgumentException.ThrowIfNullOrWhiteSpace( expectedInstanceToken );
-        long ttlSeconds = (long)TimeSpan.FromMinutes( _settings.JobExpirationMinutes ).TotalSeconds;
         RedisResult result = await _redis.GetDatabase( ).ScriptEvaluateAsync(
             TokenGuardedReleaseScript,
             [GetSagaKey( sagaId )],
-            [FieldInstanceToken, expectedInstanceToken, FieldFinalizeClaimed, FieldFinalizeClaimedAt, ttlSeconds] );
+            [FieldInstanceToken, expectedInstanceToken, FieldFinalizeClaimed, FieldFinalizeClaimedAt] );
         return (int)result == 1;
     }
 
@@ -528,7 +532,7 @@ public sealed partial class RedisSagaStateManager(
         ct.ThrowIfCancellationRequested( );
         string key = GetSagaKey(sagaId);
         IDatabase db = _redis.GetDatabase( );
-        TimeSpan ttl = TimeSpan.FromMinutes(_settings.JobExpirationMinutes);
+        // No TTL refresh here; see TokenGuardedReleaseScript for why.
         RedisResult result = await db.ScriptEvaluateAsync(
             AdvanceWriteGenerationScript,
             keys: [key],
@@ -538,7 +542,6 @@ public sealed partial class RedisSagaStateManager(
         bool advanced = (int)result == 1;
 
         if (advanced) {
-            _ = await db.KeyExpireAsync( key, ttl );
             LogWriteGenerationAdvanced( _logger, sagaId, generation );
         }
 
@@ -564,10 +567,9 @@ public sealed partial class RedisSagaStateManager(
         ArgumentOutOfRangeException.ThrowIfLessThan( advancedTo, 1 );
         ArgumentOutOfRangeException.ThrowIfLessThan( priorGeneration, 0 );
         RedisResult result = await _redis.GetDatabase( ).ScriptEvaluateAsync(
-        TokenGuardedResetScript,
-        [GetSagaKey( sagaId )],
-        [FieldWriteGeneration, advancedTo, priorGeneration, FieldInstanceToken, expectedInstanceToken,
-            (long)TimeSpan.FromMinutes( _settings.JobExpirationMinutes ).TotalSeconds] );
+            TokenGuardedResetScript,
+            [GetSagaKey( sagaId )],
+            [FieldWriteGeneration, advancedTo, priorGeneration, FieldInstanceToken, expectedInstanceToken] );
         return (int)result == 1;
     }
 

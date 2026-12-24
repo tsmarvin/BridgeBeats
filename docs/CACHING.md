@@ -110,12 +110,16 @@ incomplete refresh body to replace the currently served record.
 
 1. Writes the body to the ATProto PDS first, with a deterministic rkey (the durable step).
 2. Removes any stale lookup keys recorded under `keys:{rkey}`.
-3. Calls `AddInputLinksAsync` to write the full pointer set: a `meta:{rkey}` record, a `lookup:card:`
-   pointer, `lookup:url:` pointers for every input and provider URL, ISRC or UPC pointers from each
-   provider's external id, title/artist metadata pointers, and provider-id pointers.
+3. Calls `AddInputLinksAsync` to write the full pointer set: a `lookup:card:` pointer, `lookup:url:`
+   pointers for every input and provider URL, ISRC or UPC pointers from each provider's external id,
+   title/artist metadata pointers, provider-id pointers, the `keys:{rkey}` tracking set, and finally
+   `meta:{rkey}` as the commit marker.
 
-When an entry for the same record already exists with the same record URI, `AddInputLinksAsync`
-refreshes the TTLs on the existing keys and skips the rewrite.
+When `meta:{rkey}` already exists with the same record URI and its remaining TTL is at or above half
+of `CacheDays`, `AddInputLinksAsync` skips all writes and `EXPIRE` commands. Once the remaining TTL
+drops below half-life (or if `meta:{rkey}` has no TTL), it refreshes the secondary keys and
+`keys:{rkey}` in a pipelined batch followed by `meta:{rkey}`, falling back to a full pointer rebuild
+if the tracking set or any tracked key is missing.
 
 ### Record key generation
 

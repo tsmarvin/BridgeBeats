@@ -78,9 +78,10 @@ public sealed partial class RedisMediaLinkCache : IMediaLinkCacheRepository {
     /// <param name="redis">The Redis connection multiplexer, used for pointer operations.</param>
     /// <param name="atprotoStorage">Service for storing and retrieving result bodies on the ATProto PDS.</param>
     /// <param name="logger">Logger for cache diagnostics.</param>
-    /// <param name="cacheDays">Pointer lifetime and freshness window, in days.</param>
+    /// <param name="cacheDays">Pointer lifetime and freshness window, in days. Must be positive.</param>
     /// <param name="userDID">The user DID (Decentralized Identifier) that posts the records to the PDS, used to build record URIs.</param>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="redis"/>, <paramref name="atprotoStorage"/>, <paramref name="logger"/>, or <paramref name="userDID"/> is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="cacheDays"/> is zero or negative.</exception>
     public RedisMediaLinkCache(
         IConnectionMultiplexer redis,
         IATProtoStorageService atprotoStorage,
@@ -91,6 +92,7 @@ public sealed partial class RedisMediaLinkCache : IMediaLinkCacheRepository {
         _redis = redis ?? throw new ArgumentNullException( nameof( redis ) );
         _atprotoStorage = atprotoStorage ?? throw new ArgumentNullException( nameof( atprotoStorage ) );
         _logger = logger ?? throw new ArgumentNullException( nameof( logger ) );
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual( cacheDays, 0 );
         _cacheDays = cacheDays;
         _userDID = userDID ?? throw new ArgumentNullException( nameof( userDID ) );
         _jsonOptions = new JsonSerializerOptions {
@@ -273,13 +275,16 @@ public sealed partial class RedisMediaLinkCache : IMediaLinkCacheRepository {
     /// <param name="result">The result whose links, ids, and metadata become pointers.</param>
     /// <returns>A task that completes once all pointers and bookkeeping keys are written.</returns>
     /// <remarks>
-    /// Writes a <c>meta:{rkey}</c> bookkeeping record, a <c>lookup:card:</c> pointer, URL pointers
-    /// for every input and provider URL, ISRC/UPC pointers from each provider's external id,
-    /// title/artist metadata pointers, and provider-id pointers. All written keys are recorded in
-    /// <c>keys:{rkey}</c> so they can be refreshed or removed as a unit, and all share the configured
-    /// cache-day TTL. When an entry for the same record already exists, only the TTLs are refreshed
-    /// rather than rewriting the pointers. This is the same method the Maintenance worker calls to rebuild
-    /// Redis from the PDS.
+    /// Writes a <c>lookup:card:</c> pointer, URL pointers for every input and provider URL,
+    /// ISRC/UPC pointers from each provider's external id, title/artist metadata pointers,
+    /// provider-id pointers, the <c>keys:{rkey}</c> tracking set, and finally the <c>meta:{rkey}</c>
+    /// bookkeeping record as the commit marker. All written keys are recorded in <c>keys:{rkey}</c>
+    /// so they can be refreshed or removed as a unit, and all share the configured cache-day TTL.
+    /// When an entry for the same record already exists, pointer writes are skipped if the remaining
+    /// TTL is at or above half of the configured cache window; otherwise secondary TTLs are refreshed
+    /// in a batch before <c>meta:{rkey}</c>, falling back to a full pointer rebuild if the tracking
+    /// set or any tracked key is missing. This is the same method the Maintenance worker calls to
+    /// rebuild Redis from the PDS.
     /// </remarks>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="result"/> is null.</exception>
     /// <exception cref="ArgumentException">Thrown when <paramref name="recordUri"/> is blank or the result has no provider results.</exception>
@@ -300,40 +305,37 @@ public sealed partial class RedisMediaLinkCache : IMediaLinkCacheRepository {
             TimeSpan expiry = TimeSpan.FromDays( _cacheDays );
             bool isAlbum = result.Results.Values.First( ).IsAlbum ?? false;
 
-            // Check if this record already exists in cache with the same RecordUri
-            // If so, just refresh TTL on existing keys and skip the full write
+            // Check if this record already exists in cache with the same RecordUri.
+            // If remaining TTL is still at or above half-life, skip all writes; otherwise refresh
+            // TTLs in a batch, falling through to a full rebuild if any tracked key is missing.
             string metaKey = $"{MetaPrefix}{rkey}";
-            RedisValue existingMetaJson = await db.StringGetAsync( metaKey );
-            if (!existingMetaJson.IsNullOrEmpty) {
+            RedisValueWithExpiry existingMetaEntry = await db.StringGetWithExpiryAsync( metaKey );
+            if (!existingMetaEntry.Value.IsNullOrEmpty) {
                 CacheEntryMetadata? existingMeta = JsonSerializer.Deserialize<CacheEntryMetadata>(
-                    existingMetaJson.ToString( ),
+                    existingMetaEntry.Value.ToString( ),
                     _jsonOptions
                 );
 
                 if (existingMeta?.RecordUri == recordUri) {
-                    // Record already cached with same URI - just refresh TTL on all keys
-                    await RefreshTtlForRkeyAsync( db, rkey, expiry );
-                    if (_logger.IsEnabled( LogLevel.Debug )) {
-                        string sanitizedRkey = rkey.SanitizeForLogging( );
-                        LogCacheEntryExists( _logger, sanitizedRkey );
+                    TimeSpan refreshThreshold = TimeSpan.FromTicks( expiry.Ticks / 2 );
+                    if (existingMetaEntry.Expiry is { } remaining && remaining >= refreshThreshold) {
+                        return;
                     }
-                    return;
+
+                    bool allRefreshed = await RefreshTtlForRkeyAsync( db, rkey, metaKey, expiry );
+                    if (allRefreshed) {
+                        if (_logger.IsEnabled( LogLevel.Debug )) {
+                            string sanitizedRkey = rkey.SanitizeForLogging( );
+                            LogCacheEntryExists( _logger, sanitizedRkey );
+                        }
+                        return;
+                    }
                 }
             }
 
-            // Track all keys we create for this rkey (for cleanup on refresh)
-            List<string> allKeys = [];
-
-            // Store metadata
-            CacheEntryMetadata metadata = new( ) {
-                Rkey = rkey,
-                CardId = cardId,
-                RecordUri = recordUri,
-                CreatedAt = DateTime.UtcNow,
-                LastLookedUpAt = DateTime.UtcNow
-            };
-            _ = await db.StringSetAsync( metaKey, JsonSerializer.Serialize( metadata, _jsonOptions ), expiry );
-            allKeys.Add( metaKey );
+            // Track all keys we create for this rkey (for cleanup on refresh).
+            // Include metaKey in the tracked set, but write metaKey last as the commit marker.
+            List<string> allKeys = [metaKey];
 
             // Store card ID lookup
             string cardKey = $"{LookupCardPrefix}{cardId}";
@@ -394,6 +396,17 @@ public sealed partial class RedisMediaLinkCache : IMediaLinkCacheRepository {
                 _ = await db.KeyExpireAsync( keysSetKey, expiry );
             }
 
+            // Store metadata last as the commit marker so meta:{rkey} never carries a fresh TTL
+            // unless all secondary lookup pointers and keys:{rkey} have already been written.
+            CacheEntryMetadata metadata = new( ) {
+                Rkey = rkey,
+                CardId = cardId,
+                RecordUri = recordUri,
+                CreatedAt = DateTime.UtcNow,
+                LastLookedUpAt = DateTime.UtcNow
+            };
+            _ = await db.StringSetAsync( metaKey, JsonSerializer.Serialize( metadata, _jsonOptions ), expiry );
+
             // Verify the meta key was actually written (spot check)
             RedisValue verifyValue = await db.StringGetAsync( metaKey );
             if (verifyValue.IsNullOrEmpty) {
@@ -439,28 +452,62 @@ public sealed partial class RedisMediaLinkCache : IMediaLinkCacheRepository {
     }
 
     /// <summary>
-    /// Refreshes the TTL for all lookup keys associated with an rkey, and on the tracking set itself.
-    /// This is used during bootstrap to extend TTL for records that already exist with the same RecordUri.
+    /// Refreshes the TTL for all secondary lookup keys associated with an rkey and the tracking set
+    /// in a single pipelined Redis batch, then refreshes <paramref name="metaKey"/> last as the
+    /// commit marker.
     /// </summary>
     /// <param name="db">The Redis database to operate on.</param>
     /// <param name="rkey">The record key whose pointers should have their TTL extended.</param>
+    /// <param name="metaKey">The metadata key (<c>meta:{rkey}</c>) refreshed last after all secondary keys succeed.</param>
     /// <param name="expiry">The new TTL to apply.</param>
-    /// <returns>A task that completes once all TTLs are refreshed.</returns>
-    private static async Task RefreshTtlForRkeyAsync( IDatabase db, string rkey, TimeSpan expiry ) {
+    /// <returns>
+    /// <see langword="true"/> when at least one secondary key existed in the tracking set and every
+    /// secondary key, the tracking set itself, and <paramref name="metaKey"/> had their TTLs
+    /// refreshed; <see langword="false"/> when the tracking set was missing or any key had already
+    /// expired or been evicted.
+    /// </returns>
+    private static async Task<bool> RefreshTtlForRkeyAsync(
+        IDatabase db,
+        string rkey,
+        string metaKey,
+        TimeSpan expiry
+    ) {
         string keysSetKey = $"{KeysPrefix}{rkey}";
         RedisValue[] existingKeys = await db.SetMembersAsync( keysSetKey );
 
         if (existingKeys.Length == 0) {
-            return;
+            return false;
         }
 
-        // Refresh TTL on all keys associated with this rkey
+        List<string> secondaryKeys = new( existingKeys.Length );
         foreach (RedisValue key in existingKeys) {
-            _ = await db.KeyExpireAsync( key.ToString( ), expiry );
+            string keyStr = key.ToString( );
+            if (!string.Equals( keyStr, metaKey, StringComparison.Ordinal )) {
+                secondaryKeys.Add( keyStr );
+            }
         }
 
-        // Also refresh TTL on the keys set itself
-        _ = await db.KeyExpireAsync( keysSetKey, expiry );
+        if (secondaryKeys.Count == 0) {
+            return false;
+        }
+
+        IBatch batch = db.CreateBatch( );
+        Task<bool>[] expireTasks = new Task<bool>[secondaryKeys.Count + 1];
+
+        for (int i = 0; i < secondaryKeys.Count; i++) {
+            expireTasks[i] = batch.KeyExpireAsync( secondaryKeys[i], expiry );
+        }
+
+        // Also refresh TTL on the keys set itself before touching the meta commit marker
+        expireTasks[secondaryKeys.Count] = batch.KeyExpireAsync( keysSetKey, expiry );
+
+        batch.Execute( );
+        bool[] results = await Task.WhenAll( expireTasks );
+        if (!results.All( static refreshed => refreshed )) {
+            return false;
+        }
+
+        return await db.KeyExpireAsync( metaKey, expiry );
     }
 
     /// <summary>

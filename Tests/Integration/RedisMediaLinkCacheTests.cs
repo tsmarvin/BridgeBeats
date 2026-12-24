@@ -370,8 +370,10 @@ public class RedisMediaLinkCacheTests {
     }
 
     /// <summary>
-    /// Verifies adding input links for a record already cached under the same URI refreshes the index
-    /// key's TTL rather than reducing it (no redundant rewrite).
+    /// Verifies adding input links for a record already cached under the same URI skips both pointer
+    /// rewrites and TTL refreshes while <c>meta:{rkey}</c> is at or above half-life, refreshes TTLs
+    /// back near <see cref="CacheDays"/> once <c>meta:{rkey}</c> drops below half-life, and falls back
+    /// to a full pointer rebuild if a secondary key went missing below half-life.
     /// </summary>
     [TestMethod]
     [Timeout( 30000, CooperativeCancellation = true )]
@@ -379,33 +381,62 @@ public class RedisMediaLinkCacheTests {
         // Arrange
         MediaLinkResult result = CreateTestResult( "SKIPTEST123", false );
         string recordUri = $"at://{UserDID}/link.bridgebeats.lookup/track:SKIPTEST123";
+        const string MetaKey = "meta:track:SKIPTEST123";
+        const string IsrcKey = "lookup:isrc:SKIPTEST123";
 
         _ = _mockAtProto
             .Setup( s => s.GetMediaLinkResultAsync( recordUri ) )
             .ReturnsAsync( result );
 
-        // First call - should write to Redis
+        // First call - writes meta, pointers, and tracking set with full CacheDays (7d) TTL
         await _cache.IndexResultAsync( result, recordUri, TestContext.CancellationToken );
 
-        // Get the ISRC key value and TTL after first write
         IDatabase db = s_redis!.GetDatabase( );
-        TimeSpan? ttlBefore = await db.KeyTimeToLiveAsync( "lookup:isrc:SKIPTEST123" );
-        Assert.IsNotNull( ttlBefore, "ISRC key should exist after first write" );
+        RedisValue metaBefore = await db.StringGetAsync( MetaKey );
+        Assert.IsFalse( metaBefore.IsNullOrEmpty, "Meta key should exist after first write" );
 
-        // Wait a brief moment to ensure TTL would be different if re-written
-        await Task.Delay( 100, TestContext.CancellationToken );
+        // Lower only the ISRC key TTL to 5d while meta:{rkey} remains near 7d (>= 3.5d half-life)
+        _ = await db.KeyExpireAsync( IsrcKey, TimeSpan.FromDays( 5 ) );
 
-        // Second call with same result and recordUri - should skip write but refresh TTL
+        // Act 1 - Above half-life: must skip both pointer rewrite and TTL refresh
         await _cache.AddInputLinksAsync( recordUri, result );
 
-        // Get TTL after second call
-        TimeSpan? ttlAfter = await db.KeyTimeToLiveAsync( "lookup:isrc:SKIPTEST123" );
-        Assert.IsNotNull( ttlAfter, "ISRC key should still exist after skip" );
+        // Assert 1 - Metadata JSON is untouched and ISRC key TTL was not refreshed back above 5d
+        RedisValue metaAfterAboveHalfLife = await db.StringGetAsync( MetaKey );
+        Assert.AreEqual( metaBefore.ToString( ), metaAfterAboveHalfLife.ToString( ),
+            "Metadata JSON must remain unchanged when skipping rewrite above half-life" );
+        TimeSpan? ttlAboveHalfLife = await db.KeyTimeToLiveAsync( IsrcKey );
+        Assert.IsNotNull( ttlAboveHalfLife, "ISRC key should still exist after above-half-life skip" );
+        Assert.IsLessThanOrEqualTo( TimeSpan.FromDays( 5 ), ttlAboveHalfLife.Value,
+            "ISRC TTL should not be refreshed while meta TTL is at or above half-life" );
 
-        // TTL should be refreshed (close to original cache days)
-        // The TTL after should be >= TTL before (since we refreshed it)
-        Assert.IsGreaterThanOrEqualTo( ttlBefore!.Value.Subtract( TimeSpan.FromSeconds( 1 ) ), ttlAfter.Value,
-            "TTL should be refreshed, not reduced" );
+        // Act 2 - Shorten meta:{rkey} and ISRC key below half-life (1d < 3.5d), then call AddInputLinksAsync
+        _ = await db.KeyExpireAsync( MetaKey, TimeSpan.FromDays( 1 ) );
+        _ = await db.KeyExpireAsync( IsrcKey, TimeSpan.FromDays( 1 ) );
+        await _cache.AddInputLinksAsync( recordUri, result );
+
+        // Assert 2 - Metadata JSON is still not rewritten, while TTLs are refreshed back near CacheDays (7d)
+        RedisValue metaAfterBelowHalfLife = await db.StringGetAsync( MetaKey );
+        Assert.AreEqual( metaBefore.ToString( ), metaAfterBelowHalfLife.ToString( ),
+            "Metadata JSON must remain unchanged when refreshing TTLs below half-life" );
+        TimeSpan? ttlRefreshed = await db.KeyTimeToLiveAsync( IsrcKey );
+        Assert.IsNotNull( ttlRefreshed, "ISRC key should exist after below-half-life refresh" );
+        Assert.IsGreaterThan( TimeSpan.FromDays( CacheDays - 1 ), ttlRefreshed.Value,
+            "ISRC key TTL should be refreshed back near CacheDays when meta TTL is below half-life" );
+
+        // Act 3 - Delete a secondary key while meta:{rkey} is below half-life: batch EXPIRE detects
+        // the missing key and falls back to rebuilding the pointers
+        _ = await db.KeyDeleteAsync( IsrcKey );
+        _ = await db.KeyExpireAsync( MetaKey, TimeSpan.FromDays( 1 ) );
+        await _cache.AddInputLinksAsync( recordUri, result );
+
+        // Assert 3 - Missing ISRC key is restored with full TTL
+        RedisValue rebuiltIsrcValue = await db.StringGetAsync( IsrcKey );
+        Assert.AreEqual( recordUri, rebuiltIsrcValue.ToString( ), "Missing secondary key should be rebuilt" );
+        TimeSpan? rebuiltTtl = await db.KeyTimeToLiveAsync( IsrcKey );
+        Assert.IsNotNull( rebuiltTtl );
+        Assert.IsGreaterThan( TimeSpan.FromDays( CacheDays - 1 ), rebuiltTtl.Value,
+            "Rebuilt secondary key should carry a fresh CacheDays TTL" );
     }
 
     /// <summary>

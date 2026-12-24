@@ -64,19 +64,28 @@ services:
     image: redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
     container_name: bridgebeats-redis
     restart: unless-stopped
+    stop_grace_period: 60s
     networks:
       - internal
     command:
       - sh
       - -c
       - |
+        cat <<'EOF' > /tmp/redis.conf
+        save ""
+        appendonly yes
+        aof-use-rdb-preamble yes
+        auto-aof-rewrite-percentage 100
+        auto-aof-rewrite-min-size 256mb
+        no-appendfsync-on-rewrite yes
+        aof-load-truncated yes
+        aof-load-corrupt-tail-max-size 1048576
+        EOF
         if [ -f /run/secrets/redis_password ]; then
           password=$$(head -n 1 /run/secrets/redis_password | tr -d '\015\012')
-          printf 'requirepass %s\nappendonly yes\n' "$$password" > /tmp/redis.conf
-          exec redis-server /tmp/redis.conf
-        else
-          exec redis-server --appendonly yes
+          printf 'requirepass %s\n' "$$password" >> /tmp/redis.conf
         fi
+        exec redis-server /tmp/redis.conf
     volumes:
       - ./data/redis:/data
       - ./secrets/redis_password.txt:/run/secrets/redis_password:ro
@@ -92,8 +101,8 @@ services:
           fi
       interval: 10s
       timeout: 5s
-      retries: 5
-      start_period: 10s
+      retries: 10
+      start_period: 120s
     deploy:
       resources:
         limits:

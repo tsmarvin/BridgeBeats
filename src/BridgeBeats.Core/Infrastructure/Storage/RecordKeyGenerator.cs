@@ -10,9 +10,9 @@ namespace BridgeBeats.Core.Infrastructure.Storage;
 /// </summary>
 /// <remarks>
 /// Determinism is the point: the same input always produces the same rkey, so writes are idempotent
-/// and the same logical record naturally deduplicates. An rkey is derived from an external id when
-/// one is present (<c>album:</c> or <c>track:</c> plus the sanitized id); otherwise it is derived
-/// from a SHA-256 hash of the title, artist, and album/track kind, encoded as RFC 4648 base32.
+/// and the same logical record naturally deduplicates. The first external id that survives
+/// sanitization gets an <c>album:</c> or <c>track:</c> prefix. The fallback uses a SHA-256 hash
+/// of the title, artist, and album/track kind, encoded as RFC 4648 base32.
 /// </remarks>
 public static class RecordKeyGenerator {
 
@@ -31,36 +31,28 @@ public static class RecordKeyGenerator {
             throw new ArgumentException( "MediaLinkResult must contain at least one result", nameof( result ) );
         }
 
-        // Find the first result with a non-empty externalId
-        MusicLookupResult? firstResultWithId = result.Results.Values
-            .FirstOrDefault( r => !string.IsNullOrWhiteSpace( r.ExternalId ) );
-
-        if (firstResultWithId != null) {
-            string? rkey = GenerateRkey( firstResultWithId.ExternalId, firstResultWithId.IsAlbum ?? false );
+        foreach (MusicLookupResult providerResult in result.Results.Values) {
+            string? rkey = GenerateExternalIdRkey( providerResult.ExternalId, providerResult.IsAlbum == true );
             if (rkey is not null) { return rkey; }
         }
-        // Fallback: Generate rkey from metadata hash
+
         return GenerateMetadataBasedRkey( result );
     }
 
     /// <summary>
-    /// Generates a metadata-based rkey of the form <c>metadata:{hash}</c> from the first result's
-    /// title, artist, and album/track kind, used as a fallback when no external id is available.
+    /// Generates a metadata-based rkey of the form <c>metadata:{hash}</c> from the first provider
+    /// result with a title or artist, using that result's album/track kind.
     /// </summary>
-    /// <param name="result">The media-link result; its first provider result supplies the metadata.</param>
+    /// <param name="result">The media-link result to search for metadata.</param>
     /// <returns>
     /// An rkey <c>metadata:{hash}</c>, where the hash is the first 16 characters of the lowercase
     /// base32 encoding of the SHA-256 of the normalized <c>title|artist|kind</c> string.
     /// </returns>
-    /// <exception cref="ArgumentException">Thrown when both title and artist of the first result are empty.</exception>
+    /// <exception cref="ArgumentException">Thrown when no provider supplies a title or artist.</exception>
     private static string GenerateMetadataBasedRkey( MediaLinkResult result ) {
-        // Get first result to extract metadata
-        MusicLookupResult firstResult = result.Results.Values.First( );
-
-        // Validate that at least one of Title or Artist is non-empty
-        if (string.IsNullOrWhiteSpace( firstResult.Title ) && string.IsNullOrWhiteSpace( firstResult.Artist )) {
-            throw new ArgumentException( "Cannot generate metadata-based rkey: both Title and Artist are empty" );
-        }
+        MusicLookupResult firstResult = result.Results.Values
+            .FirstOrDefault( r => !string.IsNullOrWhiteSpace( r.Title ) || !string.IsNullOrWhiteSpace( r.Artist ) )
+            ?? throw new ArgumentException( "Cannot generate metadata-based rkey: both Title and Artist are empty" );
 
         // Create a stable string from normalized metadata (lowercase, trimmed)
         string metadataString = $"{firstResult.Title?.Trim().ToLowerInvariant() ?? ""}|{firstResult.Artist?.Trim().ToLowerInvariant() ?? ""}|{(firstResult.IsAlbum == true ? "album" : "track")}";
@@ -77,21 +69,29 @@ public static class RecordKeyGenerator {
     /// <summary>
     /// Generates an external-id-based rkey of the form <c>album:{id}</c> or <c>track:{id}</c>.
     /// </summary>
-    /// <param name="externalId">The provider external id (a UPC or ISRC). Sanitized to letters, digits, and hyphen before use.</param>
+    /// <param name="externalId">The provider external id (a UPC or ISRC). Only ASCII letters, digits, and hyphens are retained.</param>
     /// <param name="isAlbum">When <see langword="true"/>, the key uses the <c>album</c> prefix (UPC); otherwise <c>track</c> (ISRC).</param>
     /// <returns>The rkey <c>{album|track}:{sanitizedId}</c>.</returns>
-    /// <exception cref="ArgumentException">Thrown when <paramref name="externalId"/> is null, empty, or contains no valid characters after sanitization.</exception>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="externalId"/> is null, contains no ASCII letter or digit, or exceeds 506 characters after sanitization.</exception>
     public static string GenerateRkey( string externalId, bool isAlbum ) {
         if (string.IsNullOrWhiteSpace( externalId )) {
             throw new ArgumentException( "ExternalId cannot be null or empty", nameof( externalId ) );
         }
 
-        string prefix = isAlbum ? "album" : "track";
-        string sanitizedId = SanitizeForRkey( externalId );
+        return GenerateExternalIdRkey( externalId, isAlbum )
+            ?? throw new ArgumentException( "ExternalId must contain valid characters after sanitization", nameof( externalId ) );
+    }
 
-        return string.IsNullOrEmpty( sanitizedId )
-            ? throw new ArgumentException( "ExternalId must contain valid characters after sanitization", nameof( externalId ) )
-            : $"{prefix}:{sanitizedId}";
+    /// <summary>Builds an rkey when the external id survives sanitization.</summary>
+    /// <param name="externalId">The raw ISRC or UPC.</param>
+    /// <param name="isAlbum">Whether to use the album prefix.</param>
+    /// <returns>The prefixed id, or <see langword="null"/> if the sanitized id is unusable or too long.</returns>
+    private static string? GenerateExternalIdRkey( string externalId, bool isAlbum ) {
+        string sanitizedId = SanitizeForRkey( externalId );
+        if (string.IsNullOrEmpty( sanitizedId )) { return null; }
+
+        string prefix = isAlbum ? "album" : "track";
+        return $"{prefix}:{sanitizedId}";
     }
 
     /// <summary>
@@ -125,22 +125,25 @@ public static class RecordKeyGenerator {
     }
 
     /// <summary>
-    /// Strips an external id down to the characters allowed in an rkey: letters, digits, and hyphen.
+    /// Retains only ASCII letters, digits, and hyphens from an external id.
     /// </summary>
     /// <param name="externalId">The raw external id.</param>
-    /// <returns>The id with all characters other than letters, digits, and hyphen removed, or an empty string when the input is null or whitespace.</returns>
+    /// <returns>The sanitized id, or an empty string if it exceeds 506 characters or has no ASCII letter or digit.</returns>
     private static string SanitizeForRkey( string externalId ) {
         if (string.IsNullOrWhiteSpace( externalId )) {
             return string.Empty;
         }
 
-        // Keep only alphanumeric characters and hyphens
+        // Both "track:" and "album:" occupy six characters of the 512-character record key.
+        const int MaxSanitizedIdLength = 512 - 6;
         StringBuilder sb = new( );
-        foreach (char c in externalId.Where( c => char.IsLetterOrDigit( c ) || c == '-' )) {
+        foreach (char c in externalId.Where( c => char.IsAsciiLetterOrDigit( c ) || c == '-' )) {
             _ = sb.Append( c );
+            if (sb.Length > MaxSanitizedIdLength) { return string.Empty; }
         }
 
-        return sb.ToString( );
+        string sanitized = sb.ToString( );
+        return sanitized.Any( char.IsAsciiLetterOrDigit ) ? sanitized : string.Empty;
     }
 
     /// <summary>

@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 using BridgeBeats.Contracts.DTOs;
 using BridgeBeats.Contracts.Enums;
@@ -23,9 +22,8 @@ namespace BridgeBeats.Core.Domain.Providers.Tidal {
     /// bearer token from <see cref="TidalTokenHandler"/>.
     /// <para>
     /// Tidal returns a primary <c>data</c> resource plus a flat <c>included</c> array
-    /// of side-loaded resources. Mapping therefore stitches relationships against
-    /// included resources: artist names are resolved by replacing <c>|artistId|</c>
-    /// placeholders with the matching included artist's name, and album art for a track
+    /// of side-loaded resources. Artist names are resolved from the included artists
+    /// in relationship order, skipping any missing names. Album art for a track
     /// requires a secondary album lookup. Genre names found in a response are written
     /// to the <see cref="IGenreCacheService"/> as a best-effort
     /// side effect.
@@ -447,7 +445,7 @@ namespace BridgeBeats.Core.Domain.Providers.Tidal {
         /// <param name="storefront">The country code stored on the mapped result.</param>
         /// <returns>
         /// The mapped <see cref="MusicLookupResult"/>, or <see langword="null"/> when
-        /// mapping fails.
+        /// mapping fails or the resource has no usable external id, title, or artist.
         /// </returns>
         private async Task<MusicLookupResult?> ParseTidalResponse(
             TidalResource data,
@@ -479,6 +477,13 @@ namespace BridgeBeats.Core.Domain.Providers.Tidal {
                     ) {
                         result.URL = data.Attributes.ExternalLinks[0]?.Href ?? string.Empty;
                     }
+                }
+
+                if (string.IsNullOrWhiteSpace( result.Title )
+                    && string.IsNullOrWhiteSpace( result.Artist )
+                    && !result.ExternalId.Any( char.IsAsciiLetterOrDigit )
+                ) {
+                    return null;
                 }
 
                 result.ArtUrl = await GetAlbumArtUrl( included, isAlbum, storefront );
@@ -515,20 +520,12 @@ namespace BridgeBeats.Core.Domain.Providers.Tidal {
         }
 
         /// <summary>
-        /// Resolves a display artist name by stitching the resource's artist
-        /// relationship references against the side-loaded artist resources.
+        /// Joins resolved artist names in the order of the resource's artist relationships.
         /// </summary>
-        /// <remarks>
-        /// Builds a placeholder string of the form <c>|artistId| &amp; |artistId|</c>
-        /// from the relationship's artist identifiers, then replaces each
-        /// <c>|artistId|</c> placeholder with the matching included artist's name. Any
-        /// placeholder whose artist is absent from the included list is left unresolved.
-        /// </remarks>
         /// <param name="relationships">The resource's relationships, including its artists.</param>
         /// <param name="included">The side-loaded resources containing artist details.</param>
         /// <returns>
-        /// The combined artist name, or an empty string when no artist relationship is
-        /// present.
+        /// The combined artist name, or an empty string when no artist name resolves.
         /// </returns>
         private static string GetArtistName(
             TidalRelationships relationships,
@@ -538,30 +535,28 @@ namespace BridgeBeats.Core.Domain.Providers.Tidal {
                 return string.Empty;
             }
 
-            List<string> artistIds = [];
-            StringBuilder resultBuilder = new();
-
-            foreach (TidalResourceIdentifier artistInfo in relationships.Artists.Data) {
-                if (artistInfo.Type == "artists" && !string.IsNullOrWhiteSpace( artistInfo.Id )) {
-                    artistIds.Add( artistInfo.Id );
-                    _ = resultBuilder.Append( $"|{artistInfo.Id}| & " );
-                }
-            }
-
-            string result = resultBuilder.ToString( ).TrimEnd( ' ', '&' );
-
-            // Find the matching artist in the included output
+            Dictionary<string, string> namesById = new( StringComparer.Ordinal );
             foreach (TidalResource includedItem in included) {
                 if (includedItem.Type == "artists"
                     && includedItem.Attributes != null
                     && !string.IsNullOrWhiteSpace( includedItem.Id )
                     && !string.IsNullOrWhiteSpace( includedItem.Attributes.Name )
                 ) {
-                    result = result.Replace( $"|{includedItem.Id}|", includedItem.Attributes.Name );
+                    _ = namesById.TryAdd( includedItem.Id, includedItem.Attributes.Name );
                 }
             }
 
-            return result;
+            List<string> names = [];
+            foreach (TidalResourceIdentifier artist in relationships.Artists.Data) {
+                if (artist.Type == "artists"
+                    && !string.IsNullOrWhiteSpace( artist.Id )
+                    && namesById.TryGetValue( artist.Id, out string? name )
+                ) {
+                    names.Add( name );
+                }
+            }
+
+            return string.Join( " & ", names );
         }
 
         /// <summary>

@@ -85,6 +85,119 @@ namespace BridgeBeats.Tests.Unit {
         }
 
         /// <summary>
+        /// An empty first provider is skipped when a later provider supplies metadata.
+        /// </summary>
+        [TestMethod]
+        public void GenerateRkey_WithEmptyFirstProvider_UsesNextProviderMetadata( ) {
+            // Arrange
+            MusicLookupResult album = new( ) {
+                IsAlbum = true,
+                Title = "Test Album",
+                Artist = "Test Artist"
+            };
+            MediaLinkResult albumOnly = new( );
+            albumOnly.Results.Add( SupportedProviders.AppleMusic, album );
+            MediaLinkResult result = new( );
+            result.Results.Add( SupportedProviders.Tidal, new MusicLookupResult( ) );
+            result.Results.Add( SupportedProviders.AppleMusic, album );
+
+            // Act
+            string rkey = RecordKeyGenerator.GenerateRkey( result );
+
+            // Assert
+            Assert.StartsWith( "metadata:", rkey );
+            Assert.AreEqual( RecordKeyGenerator.GenerateRkey( albumOnly ), rkey );
+        }
+
+        /// <summary>
+        /// A later usable ISRC takes precedence over an earlier provider's metadata and unusable id.
+        /// </summary>
+        /// <param name="externalId">The first provider's id without ASCII letters or digits.</param>
+        [TestMethod]
+        [DataRow( "!!!" )]
+        [DataRow( "---" )]
+        [DataRow( "é音１２" )]
+        public void GenerateRkey_WithUnusableFirstExternalId_UsesNextProviderExternalId( string externalId ) {
+            // Arrange
+            MediaLinkResult result = new( );
+            result.Results.Add( SupportedProviders.Spotify, new MusicLookupResult {
+                ExternalId = externalId,
+                IsAlbum = true,
+                Title = "Test Album"
+            } );
+            result.Results.Add( SupportedProviders.Tidal, new MusicLookupResult {
+                ExternalId = "USRC12345678",
+                IsAlbum = false
+            } );
+
+            // Act
+            string rkey = RecordKeyGenerator.GenerateRkey( result );
+
+            // Assert
+            Assert.AreEqual( "track:USRC12345678", rkey );
+        }
+
+        /// <summary>
+        /// When sanitization yields no usable external id, either metadata field can supply a key.
+        /// </summary>
+        /// <param name="externalId">The provider's id without ASCII letters or digits.</param>
+        /// <param name="title">The provider's track title.</param>
+        /// <param name="artist">The provider's artist name.</param>
+        [TestMethod]
+        [DataRow( "!!!", "Test Track", "Test Artist" )]
+        [DataRow( "!!!", "Test Track", " " )]
+        [DataRow( "!!!", " ", "Test Artist" )]
+        [DataRow( "---", "Test Track", "Test Artist" )]
+        [DataRow( "é音１２", "Test Track", "Test Artist" )]
+        public void GenerateRkey_WithUnusableExternalId_FallsBackToMetadata( string externalId, string title, string artist ) {
+            // Arrange
+            MediaLinkResult result = new( );
+            result.Results.Add( SupportedProviders.Spotify, new MusicLookupResult {
+                ExternalId = externalId,
+                IsAlbum = false,
+                Title = title,
+                Artist = artist
+            } );
+
+            // Act
+            string rkey = RecordKeyGenerator.GenerateRkey( result );
+
+            // Assert
+            Assert.StartsWith( "metadata:", rkey );
+        }
+
+        /// <summary>Overlong ids give way to another provider's id or the available metadata.</summary>
+        [TestMethod]
+        public void GenerateRkey_WithOverlongExternalId_UsesNextProviderOrMetadata( ) {
+            // Arrange
+            MediaLinkResult result = new( );
+            result.Results.Add( SupportedProviders.Spotify, new MusicLookupResult {
+                ExternalId = new string( 'A', 507 ),
+                Title = "Test Track"
+            } );
+
+            // Act
+            string metadataKey = RecordKeyGenerator.GenerateRkey( result );
+            result.Results.Add( SupportedProviders.Tidal, new MusicLookupResult {
+                ExternalId = "USRC12345678"
+            } );
+            string trackKey = RecordKeyGenerator.GenerateRkey( result );
+
+            // Assert
+            Assert.StartsWith( "metadata:", metadataKey );
+            Assert.AreEqual( "track:USRC12345678", trackKey );
+        }
+
+        /// <summary>The direct overload allows exactly 506 retained characters after removing punctuation.</summary>
+        [TestMethod]
+        public void GenerateRkey_DirectMethod_EnforcesLengthAfterSanitization( ) {
+            string maxLengthId = new( '1', 506 );
+
+            Assert.AreEqual( $"album:{maxLengthId}", RecordKeyGenerator.GenerateRkey( maxLengthId + "!", true ) );
+            _ = Assert.ThrowsExactly<ArgumentException>( ( ) => RecordKeyGenerator.GenerateRkey( maxLengthId + "1", true ) );
+        }
+
+        /// <summary>
         /// An external id with characters outside <c>[A-Za-z0-9-]</c> is sanitized, dropping the
         /// disallowed characters from the rkey.
         /// </summary>
@@ -93,7 +206,7 @@ namespace BridgeBeats.Tests.Unit {
             // Arrange
             MediaLinkResult result = new( );
             result.Results.Add( SupportedProviders.Spotify, new MusicLookupResult {
-                ExternalId = "US-RC1-23-45678!@#",
+                ExternalId = "US-RC1-23-45678!@#é音１２",
                 IsAlbum = false,
                 Artist = "Test Artist",
                 Title = "Test Track",
@@ -141,6 +254,16 @@ namespace BridgeBeats.Tests.Unit {
         public void GenerateRkey_DirectMethod_WithEmptyId_ThrowsException( ) {
             // Act & Assert
             _ = Assert.ThrowsExactly<ArgumentException>( ( ) => RecordKeyGenerator.GenerateRkey( "", false ) );
+        }
+
+        /// <summary>The direct overload rejects ids with no ASCII letters or digits.</summary>
+        /// <param name="externalId">The unusable provider identifier.</param>
+        [TestMethod]
+        [DataRow( "!!!" )]
+        [DataRow( "---" )]
+        [DataRow( "é音１２" )]
+        public void GenerateRkey_DirectMethod_WithUnusableId_ThrowsException( string externalId ) {
+            _ = Assert.ThrowsExactly<ArgumentException>( ( ) => RecordKeyGenerator.GenerateRkey( externalId, false ) );
         }
 
         /// <summary>
@@ -256,6 +379,18 @@ namespace BridgeBeats.Tests.Unit {
             // Act & Assert
             ArgumentException ex = Assert.ThrowsExactly<ArgumentException>( ( ) => RecordKeyGenerator.GenerateRkey( result ) );
             Assert.Contains( "both Title and Artist are empty", ex.Message, "Exception message should contain expected text" );
+        }
+
+        /// <summary>Exhausting all providers without a usable id or metadata preserves the metadata error.</summary>
+        [TestMethod]
+        public void GenerateRkey_WithNoUsableProvider_ThrowsMetadataException( ) {
+            MediaLinkResult result = new( );
+            result.Results.Add( SupportedProviders.Spotify, new MusicLookupResult { ExternalId = "!!!" } );
+            result.Results.Add( SupportedProviders.Tidal, new MusicLookupResult { Title = " ", Artist = " " } );
+
+            ArgumentException ex = Assert.ThrowsExactly<ArgumentException>( ( ) => RecordKeyGenerator.GenerateRkey( result ) );
+
+            Assert.AreEqual( "Cannot generate metadata-based rkey: both Title and Artist are empty", ex.Message );
         }
 
         /// <summary>

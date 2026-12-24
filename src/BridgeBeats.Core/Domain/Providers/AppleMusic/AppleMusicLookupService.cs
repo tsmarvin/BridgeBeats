@@ -288,7 +288,7 @@ namespace BridgeBeats.Core.Domain.Providers.AppleMusic {
         /// <param name="song">The Apple Music song to map.</param>
         /// <param name="lookupKey">The lookup type, used for diagnostic logging.</param>
         /// <param name="storeFront">The storefront (country) to record on the result.</param>
-        /// <returns>The mapped result, or <see langword="null"/> if the song has no attributes or mapping fails.</returns>
+        /// <returns>The mapped result, or <see langword="null"/> if the song lacks an ISRC, title, and artist or mapping fails.</returns>
         private async Task<MusicLookupResult?> ParseAppleMusicSongResponse(
             AppleMusicSong song,
             LookupRequestType lookupKey,
@@ -305,6 +305,8 @@ namespace BridgeBeats.Core.Domain.Providers.AppleMusic {
                     ExternalId = song.Attributes.Isrc ?? string.Empty,
                     URL = song.Attributes.Url
                 };
+
+                if (IsEmpty( result )) { return null; }
 
                 if (song.Attributes.Artwork != null && !string.IsNullOrWhiteSpace( song.Attributes.Artwork.Url )) {
                     result.ArtUrl = song.Attributes.Artwork.Url
@@ -338,7 +340,7 @@ namespace BridgeBeats.Core.Domain.Providers.AppleMusic {
         /// <param name="album">The Apple Music album to map.</param>
         /// <param name="lookupKey">The lookup type, used for diagnostic logging.</param>
         /// <param name="storeFront">The storefront (country) to record on the result.</param>
-        /// <returns>The mapped result, or <see langword="null"/> if the album has no attributes or mapping fails.</returns>
+        /// <returns>The mapped result, or <see langword="null"/> if the album lacks a UPC, title, and artist or mapping fails.</returns>
         private MusicLookupResult? ParseAppleMusicAlbumResponse(
             AppleMusicAlbum album,
             LookupRequestType lookupKey,
@@ -356,6 +358,8 @@ namespace BridgeBeats.Core.Domain.Providers.AppleMusic {
                     URL = album.Attributes.Url
                 };
 
+                if (IsEmpty( result )) { return null; }
+
                 if (album.Attributes.Artwork != null && !string.IsNullOrWhiteSpace( album.Attributes.Artwork.Url )) {
                     result.ArtUrl = album.Attributes.Artwork.Url
                         .Replace( "{w}", album.Attributes.Artwork.Width.ToString( ) )
@@ -369,6 +373,14 @@ namespace BridgeBeats.Core.Domain.Providers.AppleMusic {
                 return null;
             }
         }
+
+        /// <summary>Checks whether the catalog item lacks all identifying fields.</summary>
+        /// <param name="result">The mapped song or album.</param>
+        /// <returns><see langword="true"/> when the title and artist are blank and the external id has no ASCII letter or digit.</returns>
+        private static bool IsEmpty( MusicLookupResult result )
+            => string.IsNullOrWhiteSpace( result.Title )
+                && string.IsNullOrWhiteSpace( result.Artist )
+                && !result.ExternalId.Any( char.IsAsciiLetterOrDigit );
 
         #endregion IMusicLookupService Private Methods
 

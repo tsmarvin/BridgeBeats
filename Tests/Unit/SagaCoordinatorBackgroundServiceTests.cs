@@ -1,10 +1,13 @@
+using System.Diagnostics.Metrics;
 using BridgeBeats.Contracts.Constants;
 using BridgeBeats.Contracts.DTOs;
 using BridgeBeats.Contracts.Enums;
 using BridgeBeats.Contracts.Interfaces;
 using BridgeBeats.Contracts.Records;
 using BridgeBeats.Core.Domain.Services.Queue;
+using BridgeBeats.Core.Infrastructure.Queue;
 using BridgeBeats.Worker.SagaCoordinator;
+using BridgeBeats.Worker.SagaCoordinator.Logging;
 using Microsoft.Extensions.Logging;
 using Moq;
 using StackExchange.Redis;
@@ -99,18 +102,18 @@ public class SagaCoordinatorBackgroundServiceTests {
         // By default the coordinator wins the finalize claim (no concurrent handler)
         _ = _sagaManagerMock
             .Setup( s => s.TryClaimFinalizeAsync( It.IsAny<string>( ), "instance-current", It.IsAny<CancellationToken>( ) ) )
-            .ReturnsAsync( true );
+            .ReturnsAsync( SagaWriteGuardOutcome.Acquired );
         _ = _sagaManagerMock
             .Setup( s => s.TryClaimFinalizeAsync( It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ) )
-            .ReturnsAsync( true );
+            .ReturnsAsync( SagaWriteGuardOutcome.Acquired );
 
         // By default the write-generation CAS advances (first call wins per generation)
         _ = _sagaManagerMock
             .Setup( s => s.TryAdvanceWriteGenerationAsync( It.IsAny<string>( ), It.IsAny<int>( ), "instance-current", It.IsAny<CancellationToken>( ) ) )
-            .ReturnsAsync( true );
+            .ReturnsAsync( SagaWriteGuardOutcome.Acquired );
         _ = _sagaManagerMock
             .Setup( s => s.TryAdvanceWriteGenerationAsync( It.IsAny<string>( ), It.IsAny<int>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ) )
-            .ReturnsAsync( true );
+            .ReturnsAsync( SagaWriteGuardOutcome.Acquired );
 
         // Token-fenced coordinator mutations succeed by default. Individual tests override these
         // setups when exercising a lost instance race or a failed durable write.
@@ -810,7 +813,7 @@ public class SagaCoordinatorBackgroundServiceTests {
             .ReturnsAsync( failedX );
         _ = _sagaManagerMock.Setup( manager => manager.TryClaimFinalizeAsync(
                 failedX.SagaId, failedX.InstanceToken!, It.IsAny<CancellationToken>( ) ) )
-            .ReturnsAsync( false );
+            .ReturnsAsync( SagaWriteGuardOutcome.Rejected );
         _ = reviewStore.Setup( store => store.GetPendingForSagaAsync(
                 failedX.SagaId, It.IsAny<CancellationToken>( ) ) )
             .ReturnsAsync( [reviewEntry] );
@@ -1987,7 +1990,7 @@ public class SagaCoordinatorBackgroundServiceTests {
         // Finalize claim is already held by a concurrent handler
         _ = _sagaManagerMock
             .Setup( s => s.TryClaimFinalizeAsync( It.IsAny<string>( ), "instance-current", It.IsAny<CancellationToken>( ) ) )
-            .ReturnsAsync( false );
+            .ReturnsAsync( SagaWriteGuardOutcome.Rejected );
 
         // Act
         using CancellationTokenSource cts = new( );
@@ -2064,12 +2067,16 @@ public class SagaCoordinatorBackgroundServiceTests {
         // The generation was already advanced by a concurrent handler
         _ = _sagaManagerMock
             .Setup( s => s.TryAdvanceWriteGenerationAsync( It.IsAny<string>( ), It.IsAny<int>( ), "instance-current", It.IsAny<CancellationToken>( ) ) )
-            .ReturnsAsync( false );
+            .ReturnsAsync( SagaWriteGuardOutcome.Rejected );
 
         using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource( TestContext.CancellationToken );
 
         // Act - drive via the parameterized write entry point
-        await service.InvokeWriteForTestAsync( partialSaga, terminal: false, cts.Token );
+        List<string> outcomes = await CaptureLifecycleOutcomesAsync(
+            ( ) => service.InvokeWriteForTestAsync( partialSaga, terminal: false, cts.Token ) );
+
+        // Assert - A lost generation race is routine and must not be reported as an expiring saga
+        Assert.IsEmpty( outcomes );
 
         // Assert - No PDS write (the loser must be completely silent)
         _atProtoStorageMock.Verify(
@@ -2086,6 +2093,119 @@ public class SagaCoordinatorBackgroundServiceTests {
         // Assert - Finalize claim never acquired on the non-terminal path
         _sagaManagerMock.Verify(
             s => s.TryClaimFinalizeAsync( It.IsAny<string>( ), "instance-current", It.IsAny<CancellationToken>( ) ),
+            Times.Never
+        );
+    }
+
+    /// <summary>
+    /// Verifies that a terminal handler refused the finalize claim writes nothing and reports why: a
+    /// saga about to expire is logged and counted as <c>finalize_skipped_expiring</c>, and a claim held
+    /// by another handler as <c>finalize_claim_lost</c>. Neither is ever reported as the other.
+    /// </summary>
+    /// <param name="claimOutcome">The refusal returned by the saga manager.</param>
+    /// <param name="expectedLifecycleOutcome">The only lifecycle outcome that may be recorded.</param>
+    /// <param name="expectedEventId">The log event id that must be written once.</param>
+    /// <param name="unexpectedEventId">The log event id of the other refusal, which must not be written.</param>
+    /// <returns>A task that completes when the refusal has been verified.</returns>
+    [TestMethod]
+    [DataRow( SagaWriteGuardOutcome.SkippedExpiring, "finalize_skipped_expiring",
+        LogEventIds.FinalizationSkippedExpiring, LogEventIds.FinalizationClaimLost )]
+    [DataRow( SagaWriteGuardOutcome.Rejected, "finalize_claim_lost",
+        LogEventIds.FinalizationClaimLost, LogEventIds.FinalizationSkippedExpiring )]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task WriteResult_Terminal_WhenClaimRefused_SkipsPdsAndReportsReason(
+        SagaWriteGuardOutcome claimOutcome,
+        string expectedLifecycleOutcome,
+        int expectedEventId,
+        int unexpectedEventId
+    ) {
+        // Arrange
+        SagaCoordinatorBackgroundService service = CreateService( );
+        LookupSagaState completeSaga = CreateCompleteSaga( );
+        _ = _loggerMock.Setup( l => l.IsEnabled( It.IsAny<LogLevel>( ) ) ).Returns( true );
+        _ = _sagaManagerMock
+            .Setup( s => s.TryClaimFinalizeAsync( TestSagaId, "instance-current", It.IsAny<CancellationToken>( ) ) )
+            .ReturnsAsync( claimOutcome );
+
+        // Act
+        List<string> outcomes = await CaptureLifecycleOutcomesAsync(
+            ( ) => service.InvokeWriteForTestAsync( completeSaga, terminal: true, TestContext.CancellationToken ) );
+
+        // Assert - the refusal is reported once, under its own outcome and event id
+        Assert.HasCount( 1, outcomes );
+        Assert.AreEqual( expectedLifecycleOutcome, outcomes[0] );
+        VerifyLogged( expectedEventId, Times.Once( ) );
+        VerifyLogged( unexpectedEventId, Times.Never( ) );
+
+        // Assert - nothing is written, announced to waiters, or cleaned up
+        _atProtoStorageMock.Verify(
+            a => a.StoreMediaLinkResultAsync( It.IsAny<MediaLinkResult>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never
+        );
+        _sagaManagerMock.Verify(
+            s => s.TrySetFinalResultUriAsync( It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never
+        );
+        _sagaManagerMock.Verify(
+            s => s.TryReleaseFinalizeClaimAsync( It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never,
+            "A claim that was never acquired must not be released"
+        );
+        _sagaManagerMock.Verify(
+            s => s.TryDeleteAsync( It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never
+        );
+        _deduplicatorMock.Verify(
+            d => d.ReleaseAsync( It.IsAny<string>( ), It.IsAny<string?>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never
+        );
+    }
+
+    /// <summary>
+    /// Verifies that a partial write refused because the saga is about to expire never reaches the PDS
+    /// and is logged and counted as <c>partial_skipped_expiring</c>. The generation was never advanced,
+    /// so it must not be reset either. Pairs with
+    /// <see cref="WriteResult_NonTerminal_WhenGenerationCasLost_IsCompletelySilent"/>, where a lost
+    /// generation race records nothing.
+    /// </summary>
+    /// <returns>A task that completes when the refusal has been verified.</returns>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task WriteResult_NonTerminal_WhenSagaIsExpiring_SkipsPdsAndReportsReason( ) {
+        // Arrange
+        SagaCoordinatorBackgroundService service = CreateService( );
+        LookupSagaState partialSaga = CreateCompleteSaga( ) with { IsPartial = true };
+        _ = _loggerMock.Setup( l => l.IsEnabled( It.IsAny<LogLevel>( ) ) ).Returns( true );
+        _ = _sagaManagerMock
+            .Setup( s => s.TryAdvanceWriteGenerationAsync( TestSagaId, 1, "instance-current", It.IsAny<CancellationToken>( ) ) )
+            .ReturnsAsync( SagaWriteGuardOutcome.SkippedExpiring );
+
+        // Act
+        List<string> outcomes = await CaptureLifecycleOutcomesAsync(
+            ( ) => service.InvokeWriteForTestAsync( partialSaga, terminal: false, TestContext.CancellationToken ) );
+
+        // Assert - the refusal is reported once, under its own outcome and event id
+        Assert.HasCount( 1, outcomes );
+        Assert.AreEqual( "partial_skipped_expiring", outcomes[0] );
+        VerifyLogged( LogEventIds.PartialWriteSkippedExpiring, Times.Once( ) );
+        VerifyLogged( LogEventIds.FinalizationClaimLost, Times.Never( ) );
+
+        // Assert - nothing is written, rolled back, or announced to waiters
+        _atProtoStorageMock.Verify(
+            a => a.StoreMediaLinkResultAsync( It.IsAny<MediaLinkResult>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never
+        );
+        _sagaManagerMock.Verify(
+            s => s.TrySetPartialResultUriAsync( It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never
+        );
+        _sagaManagerMock.Verify(
+            s => s.TryResetWriteGenerationAsync( It.IsAny<string>( ), It.IsAny<int>( ), It.IsAny<int>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never,
+            "A generation that was never advanced must not be reset"
+        );
+        _deduplicatorMock.Verify(
+            d => d.ReleaseAsync( It.IsAny<string>( ), It.IsAny<string?>( ), It.IsAny<CancellationToken>( ) ),
             Times.Never
         );
     }
@@ -2650,9 +2770,9 @@ public class SagaCoordinatorBackgroundServiceTests {
             .ReturnsAsync( ( string _, int gen, string _, CancellationToken _ ) => {
                 if (gen > storedGeneration) {
                     storedGeneration = gen;
-                    return true;
+                    return SagaWriteGuardOutcome.Acquired;
                 }
-                return false;
+                return SagaWriteGuardOutcome.Rejected;
             } );
 
         // Build three sagas representing distinct generations k=1, k=2, k=3
@@ -2710,9 +2830,11 @@ public class SagaCoordinatorBackgroundServiceTests {
         _ = _sagaManagerMock
             .Setup( s => s.TryClaimFinalizeAsync( It.IsAny<string>( ), "instance-current", It.IsAny<CancellationToken>( ) ) )
             .Returns( ( string _, string _, CancellationToken _ ) => {
-                bool won = !claimHeld;
+                SagaWriteGuardOutcome outcome = claimHeld
+                    ? SagaWriteGuardOutcome.Rejected
+                    : SagaWriteGuardOutcome.Acquired;
                 claimHeld = true;
-                return Task.FromResult( won );
+                return Task.FromResult( outcome );
             } );
 
         using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource( TestContext.CancellationToken );
@@ -3001,7 +3123,7 @@ public class SagaCoordinatorBackgroundServiceTests {
         _ = _sagaManagerMock
             .Setup( s => s.TryAdvanceWriteGenerationAsync(
                 It.IsAny<string>( ), It.IsAny<int>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ) )
-            .ReturnsAsync( true );
+            .ReturnsAsync( SagaWriteGuardOutcome.Acquired );
         _ = _sagaManagerMock
             .Setup( s => s.TrySetPartialResultUriAsync(
                 It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ) )
@@ -3880,6 +4002,56 @@ public class SagaCoordinatorBackgroundServiceTests {
     #endregion
 
     #region Helper Methods
+
+    /// <summary>
+    /// Runs an action and returns the saga lifecycle outcomes it recorded, in order. The counter is
+    /// process-wide and other test classes run in parallel, so only measurements made on the action's
+    /// own async flow are kept.
+    /// </summary>
+    /// <param name="action">The action whose lifecycle outcomes are captured.</param>
+    /// <returns>The outcomes recorded by the action.</returns>
+    private static async Task<List<string>> CaptureLifecycleOutcomesAsync( Func<Task> action ) {
+        AsyncLocal<bool> isActionFlow = new( );
+        List<string> outcomes = [];
+        using MeterListener meterListener = new( );
+        meterListener.InstrumentPublished = ( instrument, listener ) => {
+            if (instrument.Meter.Name == QueueMetrics.MeterName
+                && instrument.Name == "bridgebeats.queue.saga.lifecycle.total") {
+                listener.EnableMeasurementEvents( instrument );
+            }
+        };
+        meterListener.SetMeasurementEventCallback<long>( ( _, _, tags, _ ) => {
+            if (!isActionFlow.Value) {
+                return;
+            }
+            foreach (KeyValuePair<string, object?> tag in tags) {
+                if (tag.Key == QueueMetricTags.Outcome && tag.Value is string outcome) {
+                    outcomes.Add( outcome );
+                }
+            }
+        } );
+        meterListener.Start( );
+
+        isActionFlow.Value = true;
+        await action( );
+        return outcomes;
+    }
+
+    /// <summary>Verifies how many times the service logged a given event id, at any level.</summary>
+    /// <param name="eventId">The log event id to look for.</param>
+    /// <param name="times">The expected number of log entries.</param>
+    private void VerifyLogged( int eventId, Times times ) {
+#pragma warning disable CA1873 // The Moq Verify lambda is an expression to match against, not a logging call that runs
+        _loggerMock.Verify(
+            l => l.Log(
+                It.IsAny<LogLevel>( ),
+                It.Is<EventId>( e => e.Id == eventId ),
+                It.IsAny<It.IsAnyType>( ),
+                It.IsAny<Exception?>( ),
+                It.IsAny<Func<It.IsAnyType, Exception?, string>>( ) ),
+            times );
+#pragma warning restore CA1873
+    }
 
     /// <summary>
     /// Records the handlers the service registers with the subscriber mock, keyed by channel or

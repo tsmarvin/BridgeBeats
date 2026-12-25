@@ -57,8 +57,10 @@ public class RedisSagaStateManagerTests {
         Assert.IsTrue( await _sagaManager.DeleteAsync( sagaId, TestContext.CancellationToken ) );
         LookupSagaState second = await _sagaManager.GetOrCreateAsync(sagaId, "isrc:STALE-TOKEN", LookupRequestType.IsrcLookup, "STALE-TOKEN", cancellationToken: TestContext.CancellationToken);
         Assert.AreNotEqual( first.InstanceToken, second.InstanceToken );
-        Assert.IsFalse( await _sagaManager.TryClaimFinalizeAsync( sagaId, first.InstanceToken!, TestContext.CancellationToken ) );
-        Assert.IsTrue( await _sagaManager.TryClaimFinalizeAsync( sagaId, second.InstanceToken!, TestContext.CancellationToken ) );
+        Assert.AreEqual( SagaWriteGuardOutcome.Rejected,
+            await _sagaManager.TryClaimFinalizeAsync( sagaId, first.InstanceToken!, TestContext.CancellationToken ) );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired,
+            await _sagaManager.TryClaimFinalizeAsync( sagaId, second.InstanceToken!, TestContext.CancellationToken ) );
     }
 
     /// <summary>Initial-provider writes cannot recreate or mutate a saga after its instance is replaced.</summary>
@@ -528,9 +530,9 @@ public class RedisSagaStateManagerTests {
         await AssertTtlRenewedAsync( db, key );
 
         // Shorten the TTL again before each fence so every mutation is checked on its own. Two minutes
-        // stays above the one-minute floor for claiming finalization.
+        // stays above the one-minute floor for claiming finalization and advancing the generation.
         _ = await db.KeyExpireAsync( key, TimeSpan.FromMinutes( 2 ) );
-        Assert.IsTrue( await _sagaManager.TryClaimFinalizeAsync(
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, await _sagaManager.TryClaimFinalizeAsync(
             SagaId, token, TestContext.CancellationToken ) );
         await AssertTtlNotRenewedAsync( db, key, TimeSpan.FromMinutes( 2 ) );
 
@@ -540,7 +542,7 @@ public class RedisSagaStateManagerTests {
         await AssertTtlNotRenewedAsync( db, key, TimeSpan.FromMinutes( 2 ) );
 
         _ = await db.KeyExpireAsync( key, TimeSpan.FromMinutes( 2 ) );
-        Assert.IsTrue( await _sagaManager.TryAdvanceWriteGenerationAsync(
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, await _sagaManager.TryAdvanceWriteGenerationAsync(
             SagaId, 1, token, TestContext.CancellationToken ) );
         await AssertTtlNotRenewedAsync( db, key, TimeSpan.FromMinutes( 2 ) );
 
@@ -552,8 +554,9 @@ public class RedisSagaStateManagerTests {
 
     /// <summary>
     /// A saga with under a minute of TTL left cannot be claimed for finalization: its PDS write could
-    /// race a replacement saga. The refusal leaves the TTL and claim marker untouched. The same saga is
-    /// claimable with more time left, or with no expiry at all.
+    /// race a replacement saga. The refusal is reported as expiring and leaves the TTL and claim marker
+    /// untouched. The same saga is claimable with more time left, or with no expiry at all. A claim that
+    /// is already held is reported as rejected even when the saga is about to expire.
     /// </summary>
     /// <returns>A task that completes when the claim has been checked at each TTL.</returns>
     [TestMethod]
@@ -568,20 +571,67 @@ public class RedisSagaStateManagerTests {
         string key = $"saga:{SagaId}";
 
         _ = await db.KeyExpireAsync( key, TimeSpan.FromSeconds( 10 ) );
-        Assert.IsFalse( await _sagaManager.TryClaimFinalizeAsync(
+        Assert.AreEqual( SagaWriteGuardOutcome.SkippedExpiring, await _sagaManager.TryClaimFinalizeAsync(
             SagaId, token, TestContext.CancellationToken ) );
         await AssertTtlNotRenewedAsync( db, key, TimeSpan.FromSeconds( 10 ) );
         Assert.IsFalse( await db.HashExistsAsync( key, "finalizeClaimed" ) );
 
         _ = await db.KeyExpireAsync( key, TimeSpan.FromMinutes( 2 ) );
-        Assert.IsTrue( await _sagaManager.TryClaimFinalizeAsync(
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, await _sagaManager.TryClaimFinalizeAsync(
             SagaId, token, TestContext.CancellationToken ) );
         Assert.IsTrue( await _sagaManager.TryReleaseFinalizeClaimAsync(
             SagaId, token, TestContext.CancellationToken ) );
 
         Assert.IsTrue( await db.KeyPersistAsync( key ) );
-        Assert.IsTrue( await _sagaManager.TryClaimFinalizeAsync(
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, await _sagaManager.TryClaimFinalizeAsync(
             SagaId, token, TestContext.CancellationToken ) );
+
+        _ = await db.KeyExpireAsync( key, TimeSpan.FromSeconds( 10 ) );
+        Assert.AreEqual( SagaWriteGuardOutcome.Rejected, await _sagaManager.TryClaimFinalizeAsync(
+            SagaId, token, TestContext.CancellationToken ) );
+    }
+
+    /// <summary>
+    /// A saga with under a minute of TTL left cannot advance its write generation: its partial PDS write
+    /// could race a replacement saga. The refusal is reported as expiring and leaves the TTL and stored
+    /// generation untouched. The same saga can advance with more time left, or with no expiry at all. A
+    /// generation that was already reached, or a stale token, is reported as rejected even when the
+    /// saga is about to expire.
+    /// </summary>
+    /// <returns>A task that completes when the advance has been checked at each TTL.</returns>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task TryAdvanceWriteGenerationAsync_WhenSagaIsAboutToExpire_RefusesWithoutChangingTtl( ) {
+        const string SagaId = "write-generation-ttl-floor";
+        LookupSagaState saga = await _sagaManager.GetOrCreateAsync(
+            SagaId, "isrc:GENFLOOR001", LookupRequestType.IsrcLookup, "GENFLOOR001",
+            cancellationToken: TestContext.CancellationToken );
+        string token = saga.InstanceToken!;
+        IDatabase db = s_redis!.GetDatabase( );
+        string key = $"saga:{SagaId}";
+
+        _ = await db.KeyExpireAsync( key, TimeSpan.FromSeconds( 10 ) );
+        Assert.AreEqual( SagaWriteGuardOutcome.SkippedExpiring, await _sagaManager.TryAdvanceWriteGenerationAsync(
+            SagaId, 1, token, TestContext.CancellationToken ) );
+        await AssertTtlNotRenewedAsync( db, key, TimeSpan.FromSeconds( 10 ) );
+        Assert.IsFalse( await db.HashExistsAsync( key, "writeGeneration" ) );
+
+        _ = await db.KeyExpireAsync( key, TimeSpan.FromMinutes( 2 ) );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, await _sagaManager.TryAdvanceWriteGenerationAsync(
+            SagaId, 1, token, TestContext.CancellationToken ) );
+        await AssertTtlNotRenewedAsync( db, key, TimeSpan.FromMinutes( 2 ) );
+
+        Assert.IsTrue( await db.KeyPersistAsync( key ) );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, await _sagaManager.TryAdvanceWriteGenerationAsync(
+            SagaId, 2, token, TestContext.CancellationToken ) );
+        Assert.IsNull( await db.KeyTimeToLiveAsync( key ), "Advancing must not give a persistent saga an expiry" );
+
+        _ = await db.KeyExpireAsync( key, TimeSpan.FromSeconds( 10 ) );
+        Assert.AreEqual( SagaWriteGuardOutcome.Rejected, await _sagaManager.TryAdvanceWriteGenerationAsync(
+            SagaId, 2, token, TestContext.CancellationToken ) );
+        Assert.AreEqual( SagaWriteGuardOutcome.Rejected, await _sagaManager.TryAdvanceWriteGenerationAsync(
+            SagaId, 3, "stale-token", TestContext.CancellationToken ) );
+        Assert.AreEqual( 2, (int)await db.HashGetAsync( key, "writeGeneration" ) );
     }
 
     private static async Task AssertTtlRenewedAsync( IDatabase db, string key ) {

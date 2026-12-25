@@ -23,11 +23,12 @@ namespace BridgeBeats.Core.Infrastructure.Queue;
 /// <c>saga:pending</c>. Writes that record progress refresh the saga's TTL to the configured
 /// job-expiration window, so a stalled saga self-expires and can be retried. Claiming or releasing
 /// finalization and advancing or resetting the write generation do not refresh it, so repeated failed
-/// writes cannot keep a saga alive. Finalization cannot be claimed in the last minute of that TTL, so
-/// a write never starts on a saga that is about to expire and be replaced. Saga completeness is not
-/// stored: it is computed from the per-provider hashes at read time, so a saga reads as complete when
-/// all of its initialized providers report complete. Redis here is transport and working state, not
-/// the system of record — final results live in the ATProto PDS, referenced by the URIs stored here.
+/// writes cannot keep a saga alive. Finalization cannot be claimed, nor the write generation advanced,
+/// in the last minute of that TTL, so neither a final nor a partial write starts on a saga that is
+/// about to expire and be replaced. Saga completeness is not stored: it is computed from the
+/// per-provider hashes at read time, so a saga reads as complete when all of its initialized providers
+/// report complete. Redis here is transport and working state, not the system of record — final
+/// results live in the ATProto PDS, referenced by the URIs stored here.
 /// </remarks>
 public sealed partial class RedisSagaStateManager(
     IConnectionMultiplexer redis,
@@ -149,8 +150,9 @@ public sealed partial class RedisSagaStateManager(
     private static readonly TimeSpan s_finalizerLease = TimeSpan.FromMinutes( 15 );
 
     /// <summary>
-    /// Least remaining saga TTL, in milliseconds, at which finalization may still be claimed. A saga
-    /// closer to expiry is left to expire: its PDS write could otherwise race a replacement saga.
+    /// Least remaining saga TTL, in milliseconds, at which finalization may still be claimed or the
+    /// write generation advanced. A saga closer to expiry is left to expire: its PDS write could
+    /// otherwise race a replacement saga. Applied through <see cref="GetMinRemainingTtlMs"/>.
     /// </summary>
     private const long MinFinalizeClaimRemainingTtlMs = 60_000;
 
@@ -491,41 +493,67 @@ public sealed partial class RedisSagaStateManager(
     }
 
     /// <summary>
-    /// Claims finalization against an expected saga instance token. The claim is refused, without
-    /// changing the TTL, when the saga expires in under a minute.
+    /// Claims finalization against an expected saga instance token. The claim is refused as
+    /// <see cref="SagaWriteGuardOutcome.SkippedExpiring"/>, without changing the TTL, when the saga
+    /// expires in under a minute.
     /// </summary>
-    public async Task<bool> TryClaimFinalizeAsync( string sagaId, string expectedInstanceToken, CancellationToken cancellationToken = default ) {
+    public async Task<SagaWriteGuardOutcome> TryClaimFinalizeAsync( string sagaId, string expectedInstanceToken, CancellationToken cancellationToken = default ) {
         ArgumentException.ThrowIfNullOrWhiteSpace( sagaId );
         ArgumentException.ThrowIfNullOrWhiteSpace( expectedInstanceToken );
         return await TryClaimFinalizeCoreAsync( sagaId, expectedInstanceToken, cancellationToken );
     }
 
-    private async Task<bool> TryClaimFinalizeCoreAsync( string sagaId, RedisValue token, CancellationToken cancellationToken ) {
+    private async Task<SagaWriteGuardOutcome> TryClaimFinalizeCoreAsync( string sagaId, RedisValue token, CancellationToken cancellationToken ) {
         cancellationToken.ThrowIfCancellationRequested( );
         string key = GetSagaKey( sagaId );
         IDatabase db = _redis.GetDatabase( );
-        // Clamp below JobExpirationMinutes / 2 so tiny test/config TTLs (e.g., 1 min) stay claimable
-        // while production sagas (default 48 h) keep the full 60-second safety floor.
-        long halfJobExpirationMs = _settings.JobExpirationMinutes > 0
-            ? (long)(TimeSpan.FromMinutes( _settings.JobExpirationMinutes ).TotalMilliseconds / 2)
-            : MinFinalizeClaimRemainingTtlMs;
-        long minRemainingTtlMs = Math.Min( MinFinalizeClaimRemainingTtlMs, Math.Max( 1_000L, halfJobExpirationMs ) );
         // The TTL is only read here, never refreshed; see TokenGuardedReleaseScript for why. A saga
-        // with no expiry reports -1 and stays claimable.
+        // with no expiry has a negative pttl and stays claimable. The TTL is checked last, so the
+        // script reports an expiring saga only when the claim would otherwise have been acquired.
         RedisResult claimResult = await db.ScriptEvaluateAsync(
             "if redis.call('exists', KEYS[1]) == 0 then return 0 end; " +
             "local current = redis.call('hget', KEYS[1], ARGV[1]); if not current or current == '' or current ~= ARGV[2] then return 0 end; " +
             "if redis.call('hexists', KEYS[1], ARGV[3]) == 1 then return 0 end; " +
-            "local pttl = redis.call('pttl', KEYS[1]); if pttl >= 0 and pttl < tonumber(ARGV[6]) then return 0 end; " +
+            "local pttl = redis.call('pttl', KEYS[1]); if pttl >= 0 and pttl < tonumber(ARGV[6]) then return -1 end; " +
             "redis.call('hset', KEYS[1], ARGV[3], 'True'); redis.call('hset', KEYS[1], ARGV[4], ARGV[5]); return 1",
             [key], [FieldInstanceToken, token, FieldFinalizeClaimed, FieldFinalizeClaimedAt,
-                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds( ), minRemainingTtlMs] );
-        bool acquired = (int)claimResult == 1;
+                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds( ), GetMinRemainingTtlMs( )] );
+        SagaWriteGuardOutcome outcome = ToWriteGuardOutcome( claimResult );
 
-        LogFinalizeClaimMarker( _logger, sagaId, acquired );
+        LogFinalizeClaimMarker( _logger, sagaId, outcome );
 
-        return acquired;
+        return outcome;
     }
+
+    /// <summary>
+    /// Returns the least remaining saga TTL, in milliseconds, at which a PDS write may still start.
+    /// </summary>
+    /// <returns>
+    /// <see cref="MinFinalizeClaimRemainingTtlMs"/>, or half the configured job expiration when that is
+    /// shorter, but never under one second.
+    /// </returns>
+    private long GetMinRemainingTtlMs( ) {
+        // Clamp below JobExpirationMinutes / 2 so tiny test/config TTLs (e.g., 1 min) stay writable
+        // while production sagas (default 48 h) keep the full 60-second safety floor.
+        long halfJobExpirationMs = _settings.JobExpirationMinutes > 0
+            ? (long)(TimeSpan.FromMinutes( _settings.JobExpirationMinutes ).TotalMilliseconds / 2)
+            : MinFinalizeClaimRemainingTtlMs;
+        return Math.Min( MinFinalizeClaimRemainingTtlMs, Math.Max( 1_000L, halfJobExpirationMs ) );
+    }
+
+    /// <summary>
+    /// Maps the reply of the finalize-claim and write-generation scripts to a guard outcome: 1 is
+    /// acquired and -1 is refused because the saga is about to expire. Anything else is rejected, so an
+    /// unexpected reply never permits a write.
+    /// </summary>
+    /// <param name="result">The integer reply returned by the Lua script.</param>
+    /// <returns>The matching <see cref="SagaWriteGuardOutcome"/>.</returns>
+    private static SagaWriteGuardOutcome ToWriteGuardOutcome( RedisResult result ) =>
+        (int)result switch {
+            1 => SagaWriteGuardOutcome.Acquired,
+            -1 => SagaWriteGuardOutcome.SkippedExpiring,
+            _ => SagaWriteGuardOutcome.Rejected
+        };
 
     /// <summary>Releases finalization only when the saga instance token still matches.</summary>
     public async Task<bool> TryReleaseFinalizeClaimAsync( string sagaId, string expectedInstanceToken, CancellationToken cancellationToken = default ) {
@@ -538,45 +566,50 @@ public sealed partial class RedisSagaStateManager(
         return (int)result == 1;
     }
 
-    /// <summary>Advances write generation against an expected saga instance token.</summary>
-    public async Task<bool> TryAdvanceWriteGenerationAsync( string sagaId, int generation, string expectedInstanceToken, CancellationToken cancellationToken = default ) {
+    /// <summary>
+    /// Advances write generation against an expected saga instance token. The advance is refused as
+    /// <see cref="SagaWriteGuardOutcome.SkippedExpiring"/>, without changing the TTL, when the saga
+    /// expires in under a minute.
+    /// </summary>
+    public async Task<SagaWriteGuardOutcome> TryAdvanceWriteGenerationAsync( string sagaId, int generation, string expectedInstanceToken, CancellationToken cancellationToken = default ) {
         ArgumentException.ThrowIfNullOrWhiteSpace( sagaId );
         ArgumentException.ThrowIfNullOrWhiteSpace( expectedInstanceToken );
         ArgumentOutOfRangeException.ThrowIfLessThan( generation, 1 );
         return await TryAdvanceWriteGenerationCoreAsync( sagaId, generation, expectedInstanceToken, cancellationToken );
     }
 
-    private async Task<bool> TryAdvanceWriteGenerationCoreAsync( string sagaId, int generation, RedisValue token, CancellationToken ct ) {
+    private async Task<SagaWriteGuardOutcome> TryAdvanceWriteGenerationCoreAsync( string sagaId, int generation, RedisValue token, CancellationToken ct ) {
         ct.ThrowIfCancellationRequested( );
         string key = GetSagaKey(sagaId);
         IDatabase db = _redis.GetDatabase( );
-        // No TTL refresh here; see TokenGuardedReleaseScript for why.
+        // The TTL is only read here, never refreshed; see TokenGuardedReleaseScript for why.
         RedisResult result = await db.ScriptEvaluateAsync(
             AdvanceWriteGenerationScript,
             keys: [key],
-            values: [FieldWriteGeneration, generation, FieldInstanceToken, token]
+            values: [FieldWriteGeneration, generation, FieldInstanceToken, token, GetMinRemainingTtlMs( )]
         );
 
-        bool advanced = (int)result == 1;
+        SagaWriteGuardOutcome outcome = ToWriteGuardOutcome( result );
 
-        if (advanced) {
-            LogWriteGenerationAdvanced( _logger, sagaId, generation );
-        }
+        LogWriteGenerationAdvanced( _logger, sagaId, generation, outcome );
 
-        return advanced;
+        return outcome;
     }
 
     /// <summary>
     /// Lua script that advances the write-generation field only when the stored value is strictly
-    /// less than the requested generation. Returns 1 on advance, 0 when the stored value is
-    /// already at or above the requested generation.
+    /// less than the requested generation and the saga is not about to expire. Returns 1 on advance,
+    /// 0 when the saga is missing, its token does not match, or the stored value is already at or
+    /// above the requested generation, and -1 when the advance was refused only because the remaining
+    /// TTL is below the floor. The TTL is read, never refreshed; a saga with no expiry can advance.
     /// </summary>
     private const string AdvanceWriteGenerationScript =
         "if redis.call('exists', KEYS[1]) == 0 then return 0 end; " +
         "local token = redis.call('hget', KEYS[1], ARGV[3]); if not token or token == '' or token ~= ARGV[4] then return 0 end; " +
         "local cur = tonumber(redis.call('hget', KEYS[1], ARGV[1]) or '0'); " +
-        "if cur < tonumber(ARGV[2]) then redis.call('hset', KEYS[1], ARGV[1], ARGV[2]); return 1 " +
-        "else return 0 end";
+        "if cur >= tonumber(ARGV[2]) then return 0 end; " +
+        "local pttl = redis.call('pttl', KEYS[1]); if pttl >= 0 and pttl < tonumber(ARGV[5]) then return -1 end; " +
+        "redis.call('hset', KEYS[1], ARGV[1], ARGV[2]); return 1";
 
     /// <summary>Resets write generation only when the saga instance token still matches.</summary>
     public async Task<bool> TryResetWriteGenerationAsync( string sagaId, int advancedTo, int priorGeneration, string expectedInstanceToken, CancellationToken ct = default ) {
@@ -967,12 +1000,12 @@ public sealed partial class RedisSagaStateManager(
     /// <summary>Logs the outcome of the atomic finalize claim attempt.</summary>
     /// <param name="logger">The logger to write to.</param>
     /// <param name="sagaId">The saga id.</param>
-    /// <param name="acquired">Whether this caller won the claim.</param>
+    /// <param name="outcome">Whether the claim was acquired, rejected, or refused on an expiring saga.</param>
     [LoggerMessage(
         EventId = LogEventIds.Infrastructure.Queue.RedisSagaStateManagerFinalizeClaimMarker,
         Level = LogLevel.Debug,
-        Message = "Finalize claim for saga {SagaId}: acquired={Acquired}" )]
-    internal static partial void LogFinalizeClaimMarker( ILogger logger, string sagaId, bool acquired );
+        Message = "Finalize claim for saga {SagaId}: outcome={Outcome}" )]
+    internal static partial void LogFinalizeClaimMarker( ILogger logger, string sagaId, SagaWriteGuardOutcome outcome );
 
     /// <summary>Logs that a finalize claim was released so a retry can re-finalize.</summary>
     /// <param name="logger">The logger to write to.</param>
@@ -983,15 +1016,16 @@ public sealed partial class RedisSagaStateManager(
         Message = "Finalize claim released for saga {SagaId}" )]
     internal static partial void LogFinalizeClaimReleased( ILogger logger, string sagaId );
 
-    /// <summary>Logs that the write generation was advanced for a saga.</summary>
+    /// <summary>Logs the outcome of a write-generation advance attempt.</summary>
     /// <param name="logger">The logger to write to.</param>
     /// <param name="sagaId">The saga id.</param>
-    /// <param name="generation">The generation advanced to.</param>
+    /// <param name="generation">The generation the caller tried to advance to.</param>
+    /// <param name="outcome">Whether the advance was acquired, rejected, or refused on an expiring saga.</param>
     [LoggerMessage(
         EventId = LogEventIds.Infrastructure.Queue.RedisSagaStateManagerWriteGenerationAdvanced,
         Level = LogLevel.Debug,
-        Message = "Write generation advanced to {Generation} for saga {SagaId}" )]
-    internal static partial void LogWriteGenerationAdvanced( ILogger logger, string sagaId, int generation );
+        Message = "Write generation advance to {Generation} for saga {SagaId}: outcome={Outcome}" )]
+    internal static partial void LogWriteGenerationAdvanced( ILogger logger, string sagaId, int generation, SagaWriteGuardOutcome outcome );
 
     /// <summary>Logs the outcome of a conditional write-generation reset attempt after a pre-durability failure.</summary>
     /// <param name="logger">The logger to write to.</param>

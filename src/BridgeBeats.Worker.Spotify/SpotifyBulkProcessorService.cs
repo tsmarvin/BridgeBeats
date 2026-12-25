@@ -998,8 +998,9 @@ public sealed partial class SpotifyBulkProcessorService : BackgroundService {
     /// <remarks>
     /// When <see cref="SpotifyBatchQueueHelper.RequeueAsync"/> returns
     /// <see cref="RequeueOutcome.CapReached"/>, the Spotify provider state is written as a failure and
-    /// saga-level and per-lookup completion are published so the lookup does not hang. Other outcomes
-    /// require no further action here.
+    /// the saga id is published on <c>saga:completed</c> through <see cref="PublishSagaProgressAsync"/>
+    /// so the coordinator can finalize the saga and the lookup does not hang. Other outcomes require no
+    /// further action here.
     /// </remarks>
     private async Task RequeueSingleAsync(
         QueuedMessage<QueuedLookupRequest> message,

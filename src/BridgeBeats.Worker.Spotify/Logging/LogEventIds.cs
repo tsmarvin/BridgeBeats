@@ -157,7 +157,10 @@ public static class LogEventIds {
     /// <summary>An error occurred while checking or publishing saga completion.</summary>
     public const int SagaCompletionCheckError = 5369;
 
-    /// <summary>An error occurred while publishing a per-lookup completion event.</summary>
+    /// <summary>
+    /// Retired id 5370 (formerly <c>LogPublishCompletionError</c>); no longer emitted because the bulk
+    /// processor does not publish per-lookup completion events.
+    /// </summary>
     public const int PublishCompletionError = 5370;
 
     /// <summary>A saga was marked partial because a bulk endpoint was rate-limited.</summary>

@@ -429,6 +429,13 @@ public sealed partial class SagaCoordinatorBackgroundService(
     /// already at or above the requested generation) the method returns immediately with no write.
     /// </para>
     /// <para>
+    /// Both guards also refuse a saga that is about to expire
+    /// (<see cref="SagaWriteGuardOutcome.SkippedExpiring"/>), because its PDS write could race a
+    /// replacement saga. That refusal is logged and counted separately from a lost claim: no other
+    /// handler is doing the write, and the result stays unwritten unless a provider update renews the
+    /// saga's TTL first.
+    /// </para>
+    /// <para>
     /// On the terminal path, the saga finalize-claim operation provides the
     /// exactly-once guarantee for post-write bookkeeping (URI recording, partial-flag clear, dedup
     /// release). On the non-terminal path the write-generation CAS alone prevents double writes and
@@ -492,13 +499,17 @@ public sealed partial class SagaCoordinatorBackgroundService(
         if (terminal) {
             // Every terminal path, including the no-result review path, is fenced by the
             // instance-scoped finalize claim before it can mutate review, deduplication, or saga state.
-            bool claimed = await _sagaManager.TryClaimFinalizeAsync( saga.SagaId, instanceToken, ct );
-            if (!claimed) {
+            SagaWriteGuardOutcome claim = await _sagaManager.TryClaimFinalizeAsync( saga.SagaId, instanceToken, ct );
+            if (claim == SagaWriteGuardOutcome.SkippedExpiring) {
+                LogFinalizationSkippedExpiring( _logger, saga.SagaId );
+                QueueMetrics.RecordSagaLifecycleOutcome( "finalize_skipped_expiring" );
+                return;
+            }
+            if (claim != SagaWriteGuardOutcome.Acquired) {
                 LogFinalizationClaimLost( _logger, saga.SagaId );
                 QueueMetrics.RecordSagaLifecycleOutcome( "finalize_claim_lost" );
                 return;
             }
-
         }
 
         MediaLinkResult? finalResult = _resultCombiner.CombineResults( saga, allowIncomplete: !terminal );
@@ -635,8 +646,13 @@ public sealed partial class SagaCoordinatorBackgroundService(
             // observed, which is ≤ the number of providers N.
             int generation = finalResult.Results.Count;
 
-            bool advanced = await _sagaManager.TryAdvanceWriteGenerationAsync( saga.SagaId, generation, instanceToken, ct );
-            if (!advanced) {
+            SagaWriteGuardOutcome advance = await _sagaManager.TryAdvanceWriteGenerationAsync( saga.SagaId, generation, instanceToken, ct );
+            if (advance == SagaWriteGuardOutcome.SkippedExpiring) {
+                LogPartialWriteSkippedExpiring( _logger, saga.SagaId, generation );
+                QueueMetrics.RecordSagaLifecycleOutcome( "partial_skipped_expiring" );
+                return;
+            }
+            if (advance != SagaWriteGuardOutcome.Acquired) {
                 return;
             }
 
@@ -1484,6 +1500,25 @@ public sealed partial class SagaCoordinatorBackgroundService(
         Level = LogLevel.Debug,
         Message = "Finalize claim for saga {SagaId} already held by another handler; skipping" )]
     private static partial void LogFinalizationClaimLost( ILogger logger, string sagaId );
+
+    /// <summary>Logs that a final result was not written because its saga is about to expire.</summary>
+    /// <param name="logger">The logger to write to.</param>
+    /// <param name="sagaId">The expiring saga whose finalization was skipped.</param>
+    [LoggerMessage(
+        EventId = LogEventIds.FinalizationSkippedExpiring,
+        Level = LogLevel.Warning,
+        Message = "Saga {SagaId} is about to expire; skipping finalization so its write cannot race a replacement saga" )]
+    private static partial void LogFinalizationSkippedExpiring( ILogger logger, string sagaId );
+
+    /// <summary>Logs that a partial result was not written because its saga is about to expire.</summary>
+    /// <param name="logger">The logger to write to.</param>
+    /// <param name="sagaId">The expiring saga whose partial write was skipped.</param>
+    /// <param name="generation">The write generation that was not advanced to.</param>
+    [LoggerMessage(
+        EventId = LogEventIds.PartialWriteSkippedExpiring,
+        Level = LogLevel.Information,
+        Message = "Saga {SagaId} is about to expire; skipping its partial write at generation {Generation} so it cannot race a replacement saga" )]
+    private static partial void LogPartialWriteSkippedExpiring( ILogger logger, string sagaId, int generation );
 
     /// <summary>Logs that the final result was written to the ATProto PDS.</summary>
     /// <param name="logger">The logger to write to.</param>

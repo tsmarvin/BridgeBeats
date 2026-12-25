@@ -53,14 +53,15 @@ internal static class RedisSagaStateManagerTestExtensions {
             && await manager.TryDeleteAsync( sagaId, token, cancellationToken );
     }
 
-    internal static async Task<bool> TryClaimFinalizeAsync(
+    internal static async Task<SagaWriteGuardOutcome> TryClaimFinalizeAsync(
         this RedisSagaStateManager manager,
         string sagaId,
         CancellationToken cancellationToken = default
     ) {
         LookupSagaState? saga = await manager.GetAsync( sagaId, cancellationToken );
         return saga?.InstanceToken is { Length: > 0 } token
-            && await manager.TryClaimFinalizeAsync( sagaId, token, cancellationToken );
+            ? await manager.TryClaimFinalizeAsync( sagaId, token, cancellationToken )
+            : SagaWriteGuardOutcome.Rejected;
     }
 
     internal static async Task<bool> TryMarkSecondariesQueuedAsync(
@@ -82,7 +83,7 @@ internal static class RedisSagaStateManagerTestExtensions {
         _ = await manager.TryReleaseFinalizeClaimAsync( sagaId, token, cancellationToken );
     }
 
-    internal static async Task<bool> TryAdvanceWriteGenerationAsync(
+    internal static async Task<SagaWriteGuardOutcome> TryAdvanceWriteGenerationAsync(
         this RedisSagaStateManager manager,
         string sagaId,
         int generation,
@@ -90,7 +91,8 @@ internal static class RedisSagaStateManagerTestExtensions {
     ) {
         LookupSagaState? saga = await manager.GetAsync( sagaId, cancellationToken );
         return saga?.InstanceToken is { Length: > 0 } token
-            && await manager.TryAdvanceWriteGenerationAsync( sagaId, generation, token, cancellationToken );
+            ? await manager.TryAdvanceWriteGenerationAsync( sagaId, generation, token, cancellationToken )
+            : SagaWriteGuardOutcome.Rejected;
     }
 
     internal static async Task ResetWriteGenerationAsync(

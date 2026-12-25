@@ -873,39 +873,6 @@ public sealed partial class QueueProcessorBackgroundService : BackgroundService 
     }
 
     /// <summary>
-    /// Publishes the per-lookup completion on the <c>complete:{lookupKey}</c> channel, carrying the
-    /// saga's partial-or-final result URI (or an empty string), to wake orchestrator waiters. No-ops
-    /// (with a diagnostic log) when the saga is missing. Failures are logged and swallowed.
-    /// </summary>
-    /// <param name="sagaId">The saga whose lookup completion is announced.</param>
-    /// <param name="expectedInstanceToken">The saga instance fence.</param>
-    /// <param name="ct">Cancels the saga read.</param>
-    /// <returns>A task that completes once the publish (or no-op) finishes.</returns>
-    private async Task PublishLookupCompletionAsync( string sagaId, string expectedInstanceToken, CancellationToken ct ) {
-        try {
-            // Get the saga to retrieve the lookup key for the completion channel
-            LookupSagaState? saga = await _sagaManager.GetAsync( sagaId, ct );
-
-            if (saga is null || saga.InstanceToken != expectedInstanceToken) {
-                LogSagaNotFoundForLookupCompletion( _logger, sagaId );
-                return;
-            }
-
-            // Publish current saga result URI (may be empty for in-progress lookups)
-            // Empty publishes trigger the SagaCoordinator's pattern subscription
-            // while WaitForCompletionAsync skips them and waits for a real result
-            string resultUri = saga.PartialResultUri ?? saga.FinalResultUri ?? string.Empty;
-            string channel = $"{LookupCompleteChannelPrefix}{saga.LookupKey}";
-            ISubscriber subscriber = _redis.GetSubscriber( );
-            _ = await subscriber.PublishAsync( RedisChannel.Literal( channel ), resultUri );
-
-            LogLookupCompletionPublished( _logger, sagaId, channel );
-        } catch (Exception ex) {
-            LogLookupCompletionPublishFailed( _logger, ex, sagaId );
-        }
-    }
-
-    /// <summary>
     /// Publishes the rate-limited sentinel on the <c>complete:{lookupKey}</c> channel, signaling
     /// waiters that pending providers are rate-limited and a partial result should be returned now.
     /// No-ops (with a diagnostic log) when the saga is missing. Failures are logged and swallowed.

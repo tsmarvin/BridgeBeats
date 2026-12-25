@@ -6,6 +6,7 @@ using BridgeBeats.Contracts.Interfaces;
 using BridgeBeats.Core.Domain.Providers.Common;
 using BridgeBeats.Core.Domain.Providers.Tidal.Models;
 using BridgeBeats.Core.Infrastructure.Logging;
+using BridgeBeats.Core.Infrastructure.Storage;
 using BridgeBeats.Providers.Tidal;
 
 namespace BridgeBeats.Core.Domain.Providers.Tidal {
@@ -479,12 +480,7 @@ namespace BridgeBeats.Core.Domain.Providers.Tidal {
                     }
                 }
 
-                if (string.IsNullOrWhiteSpace( result.Title )
-                    && string.IsNullOrWhiteSpace( result.Artist )
-                    && !result.ExternalId.Any( char.IsAsciiLetterOrDigit )
-                ) {
-                    return null;
-                }
+                if (!RecordKeyGenerator.HasUsableIdentity( result )) { return null; }
 
                 result.ArtUrl = await GetAlbumArtUrl( included, isAlbum, storefront );
 

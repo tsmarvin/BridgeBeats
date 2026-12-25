@@ -110,7 +110,7 @@ public class SagaFinalizeClaimIntegrationTests {
             } );
 
         // Build a complete saga fixture with one successful provider
-        string resultJson = """{"isrc":"USRC99999001","trackName":"Race Test","artistName":"Test","url":"https://spotify.com/t/1"}""";
+        string resultJson = """{"externalId":"USRC99999001","title":"Race Test","artist":"Test","url":"https://spotify.com/t/1"}""";
         LookupSagaState completeSaga = new( ) {
             SagaId = TestSagaId,
             LookupKey = TestLookupKey,

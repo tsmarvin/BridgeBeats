@@ -87,7 +87,8 @@ public sealed class RedisSagaStateManagerHotReadTests {
     /// <summary>
     /// Claiming or releasing finalization and advancing or resetting the write generation never refresh
     /// the saga TTL, so a saga whose final or partial write keeps failing still expires instead of
-    /// being kept alive by its own retries.
+    /// being kept alive by its own retries. The claim only reads the TTL, to refuse a saga with under a
+    /// minute left.
     /// </summary>
     /// <returns>A task that completes when all four scripts have been inspected.</returns>
     [TestMethod]
@@ -95,10 +96,14 @@ public sealed class RedisSagaStateManagerHotReadTests {
         Mock<IConnectionMultiplexer> redis = new( );
         Mock<IDatabase> db = new( );
         List<string> scripts = [];
+        List<RedisValue[]> scriptArguments = [];
         _ = redis.Setup( r => r.GetDatabase( It.IsAny<int>( ), It.IsAny<object>( ) ) ).Returns( db.Object );
         _ = db.Setup( d => d.ScriptEvaluateAsync(
                 It.IsAny<string>( ), It.IsAny<RedisKey[]?>( ), It.IsAny<RedisValue[]?>( ), It.IsAny<CommandFlags>( ) ) )
-            .Callback<string, RedisKey[]?, RedisValue[]?, CommandFlags>( ( script, _, _, _ ) => scripts.Add( script ) )
+            .Callback<string, RedisKey[]?, RedisValue[]?, CommandFlags>( ( script, _, arguments, _ ) => {
+                scripts.Add( script );
+                scriptArguments.Add( arguments ?? [] );
+            } )
             .ReturnsAsync( (RedisResult)RedisResult.Create( (RedisValue)1 ) );
 
         RedisSagaStateManager manager = new(
@@ -122,6 +127,10 @@ public sealed class RedisSagaStateManagerHotReadTests {
             Assert.DoesNotContain( "expire", scripts[i], StringComparison.OrdinalIgnoreCase,
                 $"{operations[i]} must not refresh the saga TTL" );
         }
+        Assert.Contains( "redis.call('pttl', KEYS[1])", scripts[0], StringComparison.Ordinal,
+            "Claiming finalization must check the remaining saga TTL" );
+        Assert.AreEqual( 60_000L, (long)scriptArguments[0][^1],
+            "Claiming finalization must require at least a minute of remaining TTL" );
         db.Verify( d => d.KeyExpireAsync(
             It.IsAny<RedisKey>( ), It.IsAny<TimeSpan?>( ), It.IsAny<CommandFlags>( ) ), Times.Never );
         db.Verify( d => d.KeyExpireAsync(

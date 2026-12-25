@@ -23,10 +23,11 @@ namespace BridgeBeats.Core.Infrastructure.Queue;
 /// <c>saga:pending</c>. Writes that record progress refresh the saga's TTL to the configured
 /// job-expiration window, so a stalled saga self-expires and can be retried. Claiming or releasing
 /// finalization and advancing or resetting the write generation do not refresh it, so repeated failed
-/// writes cannot keep a saga alive. Saga completeness is not stored: it is computed from the
-/// per-provider hashes at read time, so a saga reads as complete when all of its initialized
-/// providers report complete. Redis here is transport and working state, not the system of record —
-/// final results live in the ATProto PDS, referenced by the URIs stored here.
+/// writes cannot keep a saga alive. Finalization cannot be claimed in the last minute of that TTL, so
+/// a write never starts on a saga that is about to expire and be replaced. Saga completeness is not
+/// stored: it is computed from the per-provider hashes at read time, so a saga reads as complete when
+/// all of its initialized providers report complete. Redis here is transport and working state, not
+/// the system of record — final results live in the ATProto PDS, referenced by the URIs stored here.
 /// </remarks>
 public sealed partial class RedisSagaStateManager(
     IConnectionMultiplexer redis,
@@ -146,6 +147,12 @@ public sealed partial class RedisSagaStateManager(
         "local token = ARGV[3]; redis.call('del', KEYS[1]); redis.call('hset', KEYS[1], 'lookupKey', ARGV[4], 'lookupType', ARGV[5], 'lookupValue', ARGV[6], 'createdAt', ARGV[7], 'partialResultUri', '', 'instanceToken', token); " +
         "if ARGV[8] ~= '' then redis.call('hset', KEYS[1], 'originPriority', ARGV[8]) end; redis.call('expire', KEYS[1], tonumber(ARGV[9])); redis.call('sadd', KEYS[#KEYS], ARGV[11]); return token";
     private static readonly TimeSpan s_finalizerLease = TimeSpan.FromMinutes( 15 );
+
+    /// <summary>
+    /// Least remaining saga TTL, in milliseconds, at which finalization may still be claimed. A saga
+    /// closer to expiry is left to expire: its PDS write could otherwise race a replacement saga.
+    /// </summary>
+    private const long MinFinalizeClaimRemainingTtlMs = 60_000;
 
     // Hash field names for provider state
 
@@ -483,7 +490,10 @@ public sealed partial class RedisSagaStateManager(
         return (int)result == 1;
     }
 
-    /// <summary>Claims finalization against an expected saga instance token.</summary>
+    /// <summary>
+    /// Claims finalization against an expected saga instance token. The claim is refused, without
+    /// changing the TTL, when the saga expires in under a minute.
+    /// </summary>
     public async Task<bool> TryClaimFinalizeAsync( string sagaId, string expectedInstanceToken, CancellationToken cancellationToken = default ) {
         ArgumentException.ThrowIfNullOrWhiteSpace( sagaId );
         ArgumentException.ThrowIfNullOrWhiteSpace( expectedInstanceToken );
@@ -494,14 +504,22 @@ public sealed partial class RedisSagaStateManager(
         cancellationToken.ThrowIfCancellationRequested( );
         string key = GetSagaKey( sagaId );
         IDatabase db = _redis.GetDatabase( );
-        // No TTL refresh here; see TokenGuardedReleaseScript for why.
+        // Clamp below JobExpirationMinutes / 2 so tiny test/config TTLs (e.g., 1 min) stay claimable
+        // while production sagas (default 48 h) keep the full 60-second safety floor.
+        long halfJobExpirationMs = _settings.JobExpirationMinutes > 0
+            ? (long)(TimeSpan.FromMinutes( _settings.JobExpirationMinutes ).TotalMilliseconds / 2)
+            : MinFinalizeClaimRemainingTtlMs;
+        long minRemainingTtlMs = Math.Min( MinFinalizeClaimRemainingTtlMs, Math.Max( 1_000L, halfJobExpirationMs ) );
+        // The TTL is only read here, never refreshed; see TokenGuardedReleaseScript for why. A saga
+        // with no expiry reports -1 and stays claimable.
         RedisResult claimResult = await db.ScriptEvaluateAsync(
             "if redis.call('exists', KEYS[1]) == 0 then return 0 end; " +
             "local current = redis.call('hget', KEYS[1], ARGV[1]); if not current or current == '' or current ~= ARGV[2] then return 0 end; " +
             "if redis.call('hexists', KEYS[1], ARGV[3]) == 1 then return 0 end; " +
+            "local pttl = redis.call('pttl', KEYS[1]); if pttl >= 0 and pttl < tonumber(ARGV[6]) then return 0 end; " +
             "redis.call('hset', KEYS[1], ARGV[3], 'True'); redis.call('hset', KEYS[1], ARGV[4], ARGV[5]); return 1",
             [key], [FieldInstanceToken, token, FieldFinalizeClaimed, FieldFinalizeClaimedAt,
-                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds( )] );
+                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds( ), minRemainingTtlMs] );
         bool acquired = (int)claimResult == 1;
 
         LogFinalizeClaimMarker( _logger, sagaId, acquired );

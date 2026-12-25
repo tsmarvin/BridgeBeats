@@ -1,13 +1,16 @@
 using System.Net;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using BridgeBeats.Contracts.DTOs;
 using BridgeBeats.Contracts.Enums;
 using BridgeBeats.Contracts.Interfaces;
+using BridgeBeats.Contracts.Records;
 using BridgeBeats.Core.Domain.Providers.AppleMusic;
 using BridgeBeats.Core.Domain.Providers.Spotify;
 using BridgeBeats.Core.Domain.Providers.Tidal;
+using BridgeBeats.Core.Infrastructure.Storage;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 
@@ -167,7 +170,7 @@ public sealed class ProviderEmptyResultGuardTests {
             }}]}
             """;
         Mock<IGenreCacheService> genreCache = new( );
-        AppleMusicLookupService service = CreateAppleMusicService( body, genreCache.Object );
+        AppleMusicLookupService service = CreateAppleMusicService( CreateFactory( "musickit-api", body ).Object, genreCache.Object );
 
         MusicLookupResult? result = await service.GetInfoByIDAsync( "12345", isAlbum );
 
@@ -189,11 +192,14 @@ public sealed class ProviderEmptyResultGuardTests {
     [DataRow( true, """{"artistName":"Artist"}""", "", "Artist", "" )]
     [DataRow( false, """{"isrc":"USAAA0000001"}""", "", "", "USAAA0000001" )]
     [DataRow( true, """{"upc":"123456789012"}""", "", "", "123456789012" )]
+    [DataRow( false, """{"name":null,"artistName":null,"url":null,"isrc":"USAAA0000001"}""", "", "", "USAAA0000001" )]
+    [DataRow( true, """{"name":null,"artistName":null,"url":null,"upc":"123456789012"}""", "", "", "123456789012" )]
     public async Task AppleMusicLookup_OneIdentifyingAttribute_ReturnsResult(
         bool isAlbum, string attributes, string title, string artist, string externalId
     ) {
         string body = $$"""{"data":[{"id":"12345","attributes":{{attributes}}}]}""";
-        AppleMusicLookupService service = CreateAppleMusicService( body, Mock.Of<IGenreCacheService>( ) );
+        Mock<IHttpClientFactory> factory = CreateFactory( "musickit-api", body );
+        AppleMusicLookupService service = CreateAppleMusicService( factory.Object, Mock.Of<IGenreCacheService>( ) );
 
         MusicLookupResult? result = await service.GetInfoByIDAsync( "12345", isAlbum );
 
@@ -201,6 +207,35 @@ public sealed class ProviderEmptyResultGuardTests {
         Assert.AreEqual( title, result.Title );
         Assert.AreEqual( artist, result.Artist );
         Assert.AreEqual( externalId, result.ExternalId );
+        Assert.AreEqual( string.Empty, result.URL );
+        Assert.AreEqual( string.Empty, result.ArtUrl );
+    }
+
+    /// <summary>An unnamed Apple Music entry does not hide a later match in the same artist list.</summary>
+    /// <param name="isAlbum">Whether the match is in the artist's albums or songs.</param>
+    /// <returns>A task that completes after the matching item and request count have been checked.</returns>
+    [TestMethod]
+    [DataRow( true )]
+    [DataRow( false )]
+    public async Task AppleMusicTitleSearch_NullNameBeforeMatch_ReturnsLaterItem( bool isAlbum ) {
+        const string Artists = """{"results":{"artists":{"data":[{"id":"12345","attributes":{"name":"Artist"}}]}}}""";
+        const string Items = """
+            {"data":[
+              {"id":"1","attributes":{"name":null}},
+              {"id":"2","attributes":{"name":"Match","artistName":"Artist"}}
+            ]}
+            """;
+        string[] responses = isAlbum ? [Artists, Items] : [Artists, """{"data":[]}""", Items];
+        Mock<IHttpClientFactory> factory = CreateFactory( "musickit-api", responses );
+        AppleMusicLookupService service = CreateAppleMusicService( factory.Object, Mock.Of<IGenreCacheService>( ) );
+
+        MusicLookupResult? result = await service.GetInfoAsync( "Match", "Artist" );
+
+        Assert.IsNotNull( result );
+        Assert.AreEqual( "Match", result.Title );
+        Assert.AreEqual( "Artist", result.Artist );
+        Assert.AreEqual( isAlbum, result.IsAlbum );
+        factory.Verify( item => item.CreateClient( "musickit-api" ), Times.Exactly( responses.Length ) );
     }
 
     /// <summary>Spotify tracks and albums with blank metadata need a usable external id.</summary>
@@ -238,6 +273,14 @@ public sealed class ProviderEmptyResultGuardTests {
     [DataRow( true, """{"artists":[{"name":"Artist"}]}""", "", "Artist", "" )]
     [DataRow( false, """{"external_ids":{"isrc":"USAAA0000001"}}""", "", "", "USAAA0000001" )]
     [DataRow( true, """{"external_ids":{"upc":"123456789012"}}""", "", "", "123456789012" )]
+    [DataRow( false, """
+        {"name":null,"artists":[{"name":null}],"external_urls":{"spotify":null},
+         "album":{"images":[{"url":null}]},"external_ids":{"isrc":"USAAA0000001"}}
+        """, "", "", "USAAA0000001" )]
+    [DataRow( true, """
+        {"name":null,"artists":[{"name":null}],"external_urls":{"spotify":null},
+         "images":[{"url":null}],"external_ids":{"upc":"123456789012"}}
+        """, "", "", "123456789012" )]
     public async Task SpotifyLookup_OneIdentifyingField_ReturnsResult(
         bool isAlbum, string body, string title, string artist, string externalId
     ) {
@@ -250,6 +293,34 @@ public sealed class ProviderEmptyResultGuardTests {
         Assert.AreEqual( title, result.Title );
         Assert.AreEqual( artist, result.Artist );
         Assert.AreEqual( externalId, result.ExternalId );
+        Assert.AreEqual( string.Empty, result.URL );
+        Assert.AreEqual( string.Empty, result.ArtUrl );
+    }
+
+    /// <summary>Previously stored provider data with null fields can still be converted to a PDS record.</summary>
+    [TestMethod]
+    public void ConvertToRecord_NullProviderFields_UsesEmptyStringsAndDefaultMarket( ) {
+        MediaLinkResult result = new( );
+        result.Results[SupportedProviders.Spotify] = new MusicLookupResult {
+            ExternalId = "USAAA0000001",
+            Artist = null!,
+            Title = null!,
+            URL = null!,
+            MarketRegion = " "
+        };
+        MethodInfo? convert = typeof( ATProtoStorageService ).GetMethod(
+            "ConvertToRecord", BindingFlags.NonPublic | BindingFlags.Static );
+        Assert.IsNotNull( convert );
+
+        MediaLinkResultRecord? record = convert.Invoke( null, [result] ) as MediaLinkResultRecord;
+
+        Assert.IsNotNull( record );
+        ProviderResultRecord row = record.Results.Single( );
+        Assert.AreEqual( "USAAA0000001", row.ExternalId );
+        Assert.AreEqual( string.Empty, row.Title );
+        Assert.AreEqual( string.Empty, row.Artist );
+        Assert.AreEqual( string.Empty, row.Url );
+        Assert.AreEqual( "us", row.MarketRegion );
     }
 
     /// <summary>Spotify bulk responses preserve the positions of empty, valid, and missing items.</summary>
@@ -285,6 +356,29 @@ public sealed class ProviderEmptyResultGuardTests {
             isAlbum ? Times.Never( ) : Times.Once( ) );
     }
 
+    /// <summary>An album id is sufficient to discover a matching track even when the album lacks metadata.</summary>
+    /// <returns>A task that completes after the full track and the lookup sequence have been checked.</returns>
+    [TestMethod]
+    public async Task SpotifyTitleSearch_AlbumWithOnlyId_FindsTrack( ) {
+        string[] responses = [
+            """{"artists":{"items":[{"id":"artist","name":"Artist"}]}}""",
+            """{"items":[{"id":"album","name":" ","artists":[]}]}""",
+            """{"items":[{"id":"untitled","name":null},{"id":"track","name":"Track"}]}""",
+            """{"id":"track","name":"Track","artists":[{"name":"Artist"}],"external_ids":{"isrc":"USAAA0000001"}}"""
+        ];
+        Mock<IHttpClientFactory> factory = CreateFactory( "spotify-api", responses );
+        SpotifyLookupService service = CreateSpotifyService( factory.Object, Mock.Of<IGenreCacheService>( ) );
+
+        MusicLookupResult? result = await service.GetInfoAsync( "Track", "Artist" );
+
+        Assert.IsNotNull( result );
+        Assert.IsFalse( result.IsAlbum );
+        Assert.AreEqual( "Track", result.Title );
+        Assert.AreEqual( "Artist", result.Artist );
+        Assert.AreEqual( "USAAA0000001", result.ExternalId );
+        factory.Verify( item => item.CreateClient( "spotify-api" ), Times.Exactly( responses.Length ) );
+    }
+
     /// <summary>A matching track in an album list cannot turn an empty full response into a hit.</summary>
     /// <returns>A task that completes after the artist, album, and track lookups.</returns>
     [TestMethod]
@@ -315,12 +409,11 @@ public sealed class ProviderEmptyResultGuardTests {
             handler, factory, NullLogger<TidalLookupService>.Instance, JsonSerializerOptions.Default, genreCache );
     }
 
-    private static AppleMusicLookupService CreateAppleMusicService( string body, IGenreCacheService genreCache ) {
+    private static AppleMusicLookupService CreateAppleMusicService( IHttpClientFactory factory, IGenreCacheService genreCache ) {
         using ECDsa key = ECDsa.Create( ECCurve.NamedCurves.nistP256 );
         AppleJwtHandler handler = new( "team", "key", key.ExportPkcs8PrivateKeyPem( ) );
-        Mock<IHttpClientFactory> factory = CreateFactory( "musickit-api", body );
         return new AppleMusicLookupService(
-            handler, factory.Object, NullLogger<AppleMusicLookupService>.Instance, JsonSerializerOptions.Default, genreCache );
+            handler, factory, NullLogger<AppleMusicLookupService>.Instance, JsonSerializerOptions.Default, genreCache );
     }
 
     private static SpotifyLookupService CreateSpotifyService( IHttpClientFactory factory, IGenreCacheService genreCache ) {

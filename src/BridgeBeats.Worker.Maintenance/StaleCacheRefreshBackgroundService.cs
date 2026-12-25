@@ -5,6 +5,7 @@ using BridgeBeats.Contracts.Interfaces;
 using BridgeBeats.Contracts.Records;
 using BridgeBeats.Core.Domain.Utilities;
 using BridgeBeats.Core.Infrastructure.Queue;
+using BridgeBeats.Core.Infrastructure.Storage;
 using BridgeBeats.Core.Infrastructure.Utilities;
 using BridgeBeats.Worker.Maintenance.Logging;
 using StackExchange.Redis;
@@ -543,11 +544,15 @@ public sealed partial class StaleCacheRefreshBackgroundService(
     }
 
     /// <summary>
-    /// Resolves the record-level external id and album discriminant from the first provider result
-    /// that carries a non-blank <see cref="MusicLookupResult.ExternalId"/>, matching the precedence
-    /// <c>RecordKeyGenerator.GenerateRkey</c> uses. Returns <see langword="true"/> when an anchor
-    /// was found.
+    /// Selects the first provider with a usable external id, using the same usability rule and
+    /// provider order as <see cref="RecordKeyGenerator.GenerateRkey(MediaLinkResult)"/>.
     /// </summary>
+    /// <param name="record">The stale record whose providers supply the refresh anchor.</param>
+    /// <param name="recordExternalId">The trimmed ISRC or UPC, or an empty string if none is usable.</param>
+    /// <param name="recordIsAlbum">Whether the selected provider identifies an album.</param>
+    /// <param name="anchorTitle">The selected provider's title, or <see langword="null"/> without an anchor.</param>
+    /// <param name="anchorArtist">The selected provider's artist, or <see langword="null"/> without an anchor.</param>
+    /// <returns><see langword="true"/> when a provider supplies a usable external id.</returns>
     private static bool TryResolveAnchor(
         MediaLinkResult record,
         out string recordExternalId,
@@ -556,7 +561,7 @@ public sealed partial class StaleCacheRefreshBackgroundService(
         out string? anchorArtist
     ) {
         foreach (MusicLookupResult r in record.Results.Values) {
-            if (!string.IsNullOrWhiteSpace( r.ExternalId )) {
+            if (RecordKeyGenerator.TrySanitizeExternalId( r.ExternalId, out _ )) {
                 recordExternalId = r.ExternalId.Trim( );
                 recordIsAlbum = r.IsAlbum ?? false;
                 anchorTitle = r.Title;

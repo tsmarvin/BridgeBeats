@@ -15,6 +15,97 @@ namespace BridgeBeats.Tests.Unit {
     [TestClass]
     public class RecordKeyGeneratorTests {
 
+        /// <summary>Sanitization returns only usable ASCII ids and clears the output on failure.</summary>
+        /// <param name="externalId">The raw provider id.</param>
+        /// <param name="expected">The sanitized id or an empty string for an unusable id.</param>
+        [TestMethod]
+        [DataRow( null, "" )]
+        [DataRow( "  ", "" )]
+        [DataRow( "---", "" )]
+        [DataRow( "!!!é音１２", "" )]
+        [DataRow( " US-rc!12é音 ", "US-rc12" )]
+        [DataRow( "-0-", "-0-" )]
+        public void TrySanitizeExternalId_FiltersCharactersAndReportsUsability( string? externalId, string expected ) {
+            bool usable = RecordKeyGenerator.TrySanitizeExternalId( externalId, out string sanitizedId );
+
+            Assert.AreEqual( expected.Length > 0, usable );
+            Assert.AreEqual( expected, sanitizedId );
+        }
+
+        /// <summary>Only retained characters count toward the limit and overlong ids are never truncated.</summary>
+        [TestMethod]
+        public void TrySanitizeExternalId_EnforcesSanitizedLengthLimit( ) {
+            string maxLengthId = new( 'A', 506 );
+
+            Assert.IsTrue( RecordKeyGenerator.TrySanitizeExternalId( maxLengthId + "!", out string validId ) );
+            Assert.AreEqual( maxLengthId, validId );
+            Assert.IsFalse( RecordKeyGenerator.TrySanitizeExternalId( maxLengthId + "-", out string invalidId ) );
+            Assert.AreEqual( string.Empty, invalidId );
+        }
+
+        /// <summary>A provider needs a usable id or at least one nonblank metadata field.</summary>
+        [TestMethod]
+        public void HasUsableIdentity_RecognizesMetadataAndRejectsUnusableIds( ) {
+            MusicLookupResult result = new( ) { Title = " ", Artist = " ", ExternalId = "---" };
+
+            Assert.IsFalse( RecordKeyGenerator.HasUsableIdentity( null ) );
+            Assert.IsFalse( RecordKeyGenerator.HasUsableIdentity( result ) );
+            result.ExternalId = new string( 'A', 507 );
+            Assert.IsFalse( RecordKeyGenerator.HasUsableIdentity( result ) );
+            result.Title = "Title";
+            Assert.IsTrue( RecordKeyGenerator.HasUsableIdentity( result ) );
+            result.Title = string.Empty;
+            result.Artist = "Artist";
+            Assert.IsTrue( RecordKeyGenerator.HasUsableIdentity( result ) );
+            result.Artist = string.Empty;
+            result.ExternalId = "USRC12345678";
+            Assert.IsTrue( RecordKeyGenerator.HasUsableIdentity( result ) );
+        }
+
+        /// <summary>Missing and unusable results return false with an empty key.</summary>
+        [TestMethod]
+        public void TryGenerateRkey_WithoutUsableProvider_ReturnsFalseAndEmptyKey( ) {
+            MediaLinkResult result = new( );
+            Assert.IsFalse( RecordKeyGenerator.TryGenerateRkey( null, out string missingKey ) );
+            Assert.AreEqual( string.Empty, missingKey );
+            Assert.IsFalse( RecordKeyGenerator.TryGenerateRkey( result, out string emptyKey ) );
+            Assert.AreEqual( string.Empty, emptyKey );
+
+            result.Results.Add( SupportedProviders.Tidal, new MusicLookupResult { ExternalId = "!!!" } );
+            result.Results.Add( SupportedProviders.Spotify, new MusicLookupResult { Title = " ", Artist = " " } );
+            Assert.IsFalse( RecordKeyGenerator.TryGenerateRkey( result, out string unusableKey ) );
+            Assert.AreEqual( string.Empty, unusableKey );
+        }
+
+        /// <summary>Later usable ids take priority over metadata, even after an empty provider.</summary>
+        [TestMethod]
+        public void TryGenerateRkey_UsesFirstMetadataUntilUsableExternalIdIsAvailable( ) {
+            MediaLinkResult result = new( );
+            result.Results.Add( SupportedProviders.Tidal, new MusicLookupResult( ) );
+            result.Results.Add( SupportedProviders.Spotify, new MusicLookupResult { Title = "Track" } );
+
+            Assert.IsTrue( RecordKeyGenerator.TryGenerateRkey( result, out string metadataKey ) );
+            Assert.StartsWith( "metadata:", metadataKey );
+            Assert.AreEqual( RecordKeyGenerator.GenerateRkey( result ), metadataKey );
+
+            result.Results.Add( SupportedProviders.AppleMusic, new MusicLookupResult {
+                ExternalId = " 123!45 ",
+                IsAlbum = true
+            } );
+            Assert.IsTrue( RecordKeyGenerator.TryGenerateRkey( result, out string albumKey ) );
+            Assert.AreEqual( "album:12345", albumKey );
+        }
+
+        /// <summary>The throwing overload retains the distinct error for an empty provider collection.</summary>
+        [TestMethod]
+        public void GenerateRkey_EmptyCollection_PreservesArgumentError( ) {
+            MediaLinkResult result = new( );
+            ArgumentException ex = Assert.ThrowsExactly<ArgumentException>( ( ) => RecordKeyGenerator.GenerateRkey( result ) );
+
+            Assert.AreEqual( nameof( result ), ex.ParamName );
+            Assert.StartsWith( "MediaLinkResult must contain at least one result", ex.Message );
+        }
+
         /// <summary>
         /// A result whose track carries an ISRC external id produces the rkey <c>track:{externalId}</c>.
         /// </summary>

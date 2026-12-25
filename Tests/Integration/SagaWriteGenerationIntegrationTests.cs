@@ -109,7 +109,7 @@ public class SagaWriteGenerationIntegrationTests {
                 return $"at://did:plc:test/com.bridgebeats.medialink/{rkey}";
             } );
 
-        string resultJson = """{"isrc":"USRC99999002","trackName":"Race Test","artistName":"Test","url":"https://spotify.com/t/1"}""";
+        string resultJson = """{"externalId":"USRC99999002","title":"Race Test","artist":"Test","url":"https://spotify.com/t/1"}""";
         LookupSagaState completeSaga = new( ) {
             SagaId = TestSagaId,
             LookupKey = TestLookupKey,
@@ -248,7 +248,7 @@ public class SagaWriteGenerationIntegrationTests {
             } );
 
         // One successful Spotify provider result — generation = Results.Count = 1
-        string resultJson = """{"isrc":"USRC99999002","trackName":"Race Test","artistName":"Test","url":"https://spotify.com/t/1"}""";
+        string resultJson = """{"externalId":"USRC99999002","title":"Race Test","artist":"Test","url":"https://spotify.com/t/1"}""";
         LookupSagaState partialSaga = new( ) {
             SagaId = TestSagaId,
             LookupKey = TestLookupKey,

@@ -6,6 +6,7 @@ using BridgeBeats.Contracts.Interfaces;
 using BridgeBeats.Contracts.Records;
 using BridgeBeats.Core.Domain.Services.Queue;
 using BridgeBeats.Core.Infrastructure.Queue;
+using BridgeBeats.Core.Infrastructure.Storage;
 using BridgeBeats.Worker.SagaCoordinator.Logging;
 using StackExchange.Redis;
 
@@ -44,7 +45,7 @@ namespace BridgeBeats.Worker.SagaCoordinator;
 /// </description></item>
 /// </list>
 /// <para>
-/// When the first provider returns an external id (an ISRC for tracks or a UPC for albums), the
+/// When a provider returns a usable external id (an ISRC for tracks or a UPC for albums), the
 /// coordinator fans out secondary lookups to the other enabled providers so the final card spans
 /// every provider. It first consults the ISRC/UPC cache and materializes any cached provider
 /// results straight into the saga; only the still-missing providers are queued. Interactive sagas
@@ -102,6 +103,10 @@ public sealed partial class SagaCoordinatorBackgroundService(
     private static readonly TimeSpan s_pollingInterval = TimeSpan.FromSeconds( 30 );
     private static readonly TimeSpan s_minimumSagaAge = TimeSpan.FromSeconds( 15 );
     private const int PollingBatchLimit = 100;
+
+    /// <summary>Error logged when no record key can be derived from a saga's combined result.</summary>
+    private const string NoRecordKeyMessage =
+        "Cannot generate record key: combined provider results have no usable external id, title, or artist.";
 
     /// <summary>
     /// Serializer options used when writing a cached provider result into per-provider saga state.
@@ -437,12 +442,13 @@ public sealed partial class SagaCoordinatorBackgroundService(
     /// not released, preventing re-entrant writes against an already-recorded URI.
     /// </para>
     /// <para>
-    /// A pre-durability <see cref="ArgumentException"/> is deterministic instead: the combined result
-    /// itself cannot be stored (for example, no record key can be derived from it), so repeating the
-    /// write cannot succeed. The terminal path discards the saga through
-    /// <see cref="CleanupTerminalUnusableSagaAsync"/>. The non-terminal path keeps the advanced
-    /// generation, which blocks a retry at the same provider count while still allowing a write once
-    /// another provider succeeds.
+    /// A combined result with no usable external id, title, or artist is deterministic instead: no
+    /// record key can be derived from it, so repeating the write cannot succeed. Both paths check for
+    /// this with <see cref="RecordKeyGenerator.TryGenerateRkey"/> before calling the PDS, rather than
+    /// inferring it from an exception type that an unrelated fault could also throw. The terminal path
+    /// discards the saga through <see cref="CleanupTerminalUnusableSagaAsync"/>. The non-terminal path
+    /// keeps the advanced generation, which blocks a retry at the same provider count while still
+    /// allowing a write once another provider succeeds.
     /// </para>
     /// </remarks>
     /// <param name="saga">The saga to write a result for.</param>
@@ -515,6 +521,19 @@ public sealed partial class SagaCoordinatorBackgroundService(
         }
 
         if (terminal) {
+            if (!RecordKeyGenerator.TryGenerateRkey( finalResult, out _ )) {
+                // Handing the claim back would make the polling sweep repeat the same failure on
+                // every cycle. Discard the saga the same way as a terminal saga with no result.
+                LogFailedToWriteFinal( _logger, new InvalidOperationException( NoRecordKeyMessage ), saga.SagaId );
+                await CleanupTerminalUnusableSagaAsync(
+                    saga,
+                    instanceToken,
+                    "The combined provider result has no usable external id, title, or artist.",
+                    "terminal_unpersistable_result",
+                    ct );
+                return;
+            }
+
             // Terminal path: gated above by the finalize claim only. The generation CAS is not
             // used here because the generation counts successful providers, and a saga that
             // completes via the last leg failing has the same generation it had when the
@@ -595,17 +614,6 @@ public sealed partial class SagaCoordinatorBackgroundService(
                         saga, durableRecordUri, uriRecorded, CancellationToken.None );
                 }
                 throw;
-            } catch (ArgumentException ex) when (!pdsWritten) {
-                // Deterministic: the combined result itself cannot be stored, so handing the claim
-                // back for the polling sweep would repeat the same failure on every cycle. Discard
-                // the saga the same way as a terminal saga with no result.
-                LogFailedToWriteFinal( _logger, ex, saga.SagaId );
-                await CleanupTerminalUnusableSagaAsync(
-                    saga,
-                    instanceToken,
-                    $"The combined provider result could not be persisted: {ex.Message}",
-                    "terminal_unpersistable_result",
-                    ct );
             } catch (Exception ex) {
                 LogFailedToWriteFinal( _logger, ex, saga.SagaId );
 
@@ -632,14 +640,20 @@ public sealed partial class SagaCoordinatorBackgroundService(
                 return;
             }
 
+            if (!RecordKeyGenerator.TryGenerateRkey( finalResult, out _ )) {
+                // Keep the advanced generation so the same provider count is not retried. Another
+                // provider succeeding yields a higher generation and can still write, and the
+                // terminal path discards the saga if none supplies a usable identity.
+                LogFailedToWritePartial( _logger, new InvalidOperationException( NoRecordKeyMessage ), saga.SagaId );
+                return;
+            }
+
             finalResult.RateLimitedProviders = saga.RateLimitInfo?.Select( r => r.Provider ).ToList( );
 
-            bool pdsWritten = false;
             bool uriRecorded = false;
 
             try {
                 string recordUri = await _atProtoStorage.StoreMediaLinkResultAsync( finalResult, ct );
-                pdsWritten = true;
 
                 LogWrotePartialToAtProto( _logger, saga.SagaId, recordUri );
 
@@ -669,11 +683,6 @@ public sealed partial class SagaCoordinatorBackgroundService(
                     _ = await _sagaManager.TryResetWriteGenerationAsync( saga.SagaId, generation, generation - 1, instanceToken, CancellationToken.None );
                 }
                 throw;
-            } catch (ArgumentException ex) when (!pdsWritten) {
-                // Deterministic: this provider set cannot be stored. Keep the advanced generation so
-                // the same set is not retried; another provider succeeding yields a higher generation
-                // and can still write, and the terminal path discards the saga if none does.
-                LogFailedToWritePartial( _logger, ex, saga.SagaId );
             } catch (Exception ex) {
                 LogFailedToWritePartial( _logger, ex, saga.SagaId );
 
@@ -900,16 +909,19 @@ public sealed partial class SagaCoordinatorBackgroundService(
     }
 
     /// <summary>
-    /// Decides whether to fan out secondary provider lookups and, if so, queues them. When the first
-    /// provider returned an external id (ISRC for tracks, UPC for albums), the coordinator wants the
-    /// other enabled providers too. It checks the ISRC/UPC cache first and materializes any cached
-    /// provider results straight into the saga to avoid re-querying; only the providers that are still
-    /// missing are queued as secondary <see cref="QueuedLookupRequest"/>s. A single-winner marker
+    /// Decides whether to fan out secondary provider lookups and, if so, queues them. When any
+    /// provider returned a usable external id (ISRC for tracks, UPC for albums), the coordinator wants
+    /// the other enabled providers too. The first id that survives
+    /// <see cref="RecordKeyGenerator.TrySanitizeExternalId"/> is used, in its sanitized form, so a
+    /// malformed id from one provider neither reaches the others nor hides a usable one. It checks the
+    /// ISRC/UPC cache first and materializes any cached provider results straight into the saga to
+    /// avoid re-querying; only the providers that are still missing are queued as secondary
+    /// <see cref="QueuedLookupRequest"/>s. A single-winner marker
     /// (<see cref="Contracts.Interfaces.ISagaStateManager.TryMarkSecondariesQueuedAsync(string, string, CancellationToken)"/>)
     /// guards against duplicate fan-out by concurrent handlers. ISRC/UPC-origin sagas are skipped
     /// because they are already keyed by the canonical id.
     /// </summary>
-    /// <param name="result">The combined result whose first provider supplies the external id.</param>
+    /// <param name="result">The combined result whose first usable external id drives the fan-out.</param>
     /// <param name="originalSaga">The saga being processed; its provider states may be extended in place.</param>
     /// <param name="ct">A token that cancels the operation.</param>
     /// <returns>
@@ -931,16 +943,25 @@ public sealed partial class SagaCoordinatorBackgroundService(
             return false;
         }
 
-        // Get the first result to extract external ID
-        MusicLookupResult? firstResult = result.Results.Values.FirstOrDefault();
-        if (firstResult is null || string.IsNullOrWhiteSpace( firstResult.ExternalId )) {
+        // Find the first provider result whose external ID is usable
+        MusicLookupResult? sourceResult = null;
+        SupportedProviders initialProvider = default;
+        string externalId = string.Empty;
+        foreach ((SupportedProviders candidateProvider, MusicLookupResult lookupResult) in result.Results) {
+            if (RecordKeyGenerator.TrySanitizeExternalId( lookupResult.ExternalId, out string sanitizedExternalId )) {
+                sourceResult = lookupResult;
+                initialProvider = candidateProvider;
+                externalId = sanitizedExternalId;
+                break;
+            }
+        }
+
+        if (sourceResult is null) {
             LogNoExternalId( _logger, originalSaga.SagaId );
             return false;
         }
 
-        string externalId = firstResult.ExternalId;
-        bool isAlbum = firstResult.IsAlbum ?? false;
-        SupportedProviders initialProvider = result.Results.Keys.First();
+        bool isAlbum = sourceResult.IsAlbum ?? false;
 
         // Determine which providers still need lookups (not the initial provider)
         List<SupportedProviders> otherProviders = [.. _enabledProviders.Where(p => p != initialProvider && !result.Results.ContainsKey(p))];
@@ -1074,8 +1095,8 @@ public sealed partial class SagaCoordinatorBackgroundService(
                     SagaId = originalSaga.SagaId,  // Use original saga ID!
                     SagaInstanceToken = instanceToken,
                     IsAlbum = isAlbum,
-                    Title = firstResult.Title,
-                    Artist = firstResult.Artist,
+                    Title = sourceResult.Title,
+                    Artist = sourceResult.Artist,
                     OriginPriority = originalSaga.OriginPriority
                 };
 

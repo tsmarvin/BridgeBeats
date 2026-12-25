@@ -852,10 +852,42 @@ public class StaleCacheRefreshBackgroundServiceTests {
             "ISRC fallback value should be uppercased" );
     }
 
-    /// <summary>
-    /// One provider absent, IsAlbum=true, UPC present → UpcLookup fallback leg; UPC is trim-only
-    /// (not uppercased).
-    /// </summary>
+    /// <summary>Refresh legs use the first usable external id and its provider's kind and metadata.</summary>
+    /// <param name="externalId">The second provider's ISRC, optionally padded with whitespace or lowercase.</param>
+    [TestMethod]
+    [DataRow( "USRC12345678" )]
+    [DataRow( " usrc12345678 " )]
+    public void DeriveRefreshLegs_UnusableFirstExternalId_UsesNextProviderAnchor( string externalId ) {
+        MediaLinkResult record = new( );
+        record.Results[SupportedProviders.Spotify] = new MusicLookupResult {
+            URL = "https://open.spotify.com/album/3TESTID111",
+            ExternalId = "!!!",
+            IsAlbum = true
+        };
+        record.Results[SupportedProviders.AppleMusic] = new MusicLookupResult {
+            ExternalId = externalId,
+            IsAlbum = false,
+            Title = "Test Track",
+            Artist = "Test Artist"
+        };
+
+        IReadOnlyList<StaleCacheRefreshBackgroundService.RefreshLeg> legs =
+            StaleCacheRefreshBackgroundService.DeriveRefreshLegs(
+                record, [SupportedProviders.Spotify, SupportedProviders.Tidal] );
+
+        Assert.HasCount( 2, legs );
+        StaleCacheRefreshBackgroundService.RefreshLeg native = legs.Single( leg => leg.Provider == SupportedProviders.Spotify );
+        Assert.AreEqual( LookupRequestType.IsrcLookup, native.FallbackLookupType );
+        Assert.AreEqual( "USRC12345678", native.FallbackLookupValue );
+        StaleCacheRefreshBackgroundService.RefreshLeg fallback = legs.Single( leg => leg.Provider == SupportedProviders.Tidal );
+        Assert.AreEqual( LookupRequestType.IsrcLookup, fallback.LookupType );
+        Assert.AreEqual( "USRC12345678", fallback.LookupValue );
+        Assert.IsFalse( fallback.IsAlbum );
+        Assert.AreEqual( "Test Track", fallback.Title );
+        Assert.AreEqual( "Test Artist", fallback.Artist );
+    }
+
+    /// <summary>Missing album providers use a trimmed UPC with its original casing.</summary>
     [TestMethod]
     public void DeriveRefreshLegs_MissingProviderAlbumWithUpc_EmitsUpcFallbackLeg( ) {
         MediaLinkResult record = new( ) { LookedUpAt = DateTime.UtcNow.AddDays( -60 ) };

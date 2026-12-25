@@ -62,8 +62,8 @@ in the class):
 
 | Key pattern | Holds | Example |
 |---|---|---|
-| `lookup:isrc:{ISRC}` | Record URI, keyed by upper-cased ISRC | `lookup:isrc:USRC17607839` |
-| `lookup:upc:{UPC}` | Record URI, keyed by upper-cased UPC | `lookup:upc:00602537518357` |
+| `lookup:isrc:{ISRC}` | Record URI, keyed by sanitized, upper-cased ISRC | `lookup:isrc:USRC17607839` |
+| `lookup:upc:{UPC}` | Record URI, keyed by sanitized, upper-cased UPC | `lookup:upc:00602537518357` |
 | `lookup:url:{urlHash}` | Record URI, keyed by hashed input URL | `lookup:url:abc123...` |
 | `lookup:card:{cardId}` | Record URI, keyed by card id | `lookup:card:xyz789` |
 | `lookup:provider:{provider}:{id}` | Record URI, keyed by provider and provider id | `lookup:provider:Spotify:track123` |
@@ -85,8 +85,9 @@ Every key written for an entry shares a TTL of `CacheDays` and is recorded in th
 3. Returns the result, its record URI, and an `isStale` flag.
 
 The ISRC and UPC lookups add a fallback: on a Redis pointer miss they derive the expected record URI
-from the external id and query the PDS directly, re-indexing in Redis when the record is found. A
-record present on the PDS but missing from Redis can still be served.
+from the external id and query the PDS directly, force-rebuilding all Redis lookup pointers for the
+record when it is found on the PDS (even if `meta:{rkey}` still has remaining TTL above its refresh
+threshold). A record present on the PDS but missing a pointer in Redis is therefore repaired on hit.
 
 ### Staleness
 
@@ -106,20 +107,28 @@ incomplete refresh body to replace the currently served record.
 
 ### Storage flow
 
-`CacheResultAsync` stores and indexes a result:
+Storing and indexing a result proceeds in two stages:
 
-1. Writes the body to the ATProto PDS first, with a deterministic rkey (the durable step).
-2. Removes any stale lookup keys recorded under `keys:{rkey}`.
-3. Calls `AddInputLinksAsync` to write the full pointer set: a `lookup:card:` pointer, `lookup:url:`
-   pointers for every input and provider URL, ISRC or UPC pointers from each provider's external id,
-   title/artist metadata pointers, provider-id pointers, the `keys:{rkey}` tracking set, and finally
-   `meta:{rkey}` as the commit marker.
+1. The saga coordinator writes the result body to the ATProto PDS first via
+   `ATProtoStorageService.StoreMediaLinkResultAsync`, using a deterministic rkey (the durable step).
+2. The coordinator then calls `RedisMediaLinkCache.IndexResultAsync`, which removes any stale lookup
+   keys recorded under `keys:{rkey}` and rebuilds the full pointer set (`forceRebuild: true`) using
+   the authoritative `rkey` extracted from `at://{did}/{collection}/{rkey}` (falling back to
+   `RecordKeyGenerator.GenerateRkey` if the URI is not a valid three-segment AT-URI): a
+   `lookup:card:` pointer, `lookup:url:` pointers for every input and provider URL, sanitized ISRC or
+   UPC pointers (`IsAlbum == true` → `lookup:upc:`, otherwise `lookup:isrc:`), title/artist metadata
+   pointers, provider-id pointers, the `keys:{rkey}` tracking set, and finally `meta:{rkey}` as the
+   commit marker.
 
-When `meta:{rkey}` already exists with the same record URI and its remaining TTL is at or above half
-of `CacheDays`, `AddInputLinksAsync` skips all writes and `EXPIRE` commands. Once the remaining TTL
-drops below half-life (or if `meta:{rkey}` has no TTL), it refreshes the secondary keys and
-`keys:{rkey}` in a pipelined batch followed by `meta:{rkey}`, falling back to a full pointer rebuild
-if the tracking set or any tracked key is missing.
+During periodic cache bootstrap (`AddInputLinksAsync`, `forceRebuild: false`), extracting the
+authoritative `rkey` directly from `recordUri` preserves historical PDS record keys and card IDs. When
+`meta:{rkey}` already exists with the same record URI and its remaining TTL is at or above the
+record's deterministic refresh threshold—jittered uniformly across 40%–60% of `CacheDays` via a
+SHA-256 hash of `rkey` so bootstrap `EXPIRE` refreshes spread across runs instead of spiking on one
+pass—`AddInputLinksAsync` skips all writes and `EXPIRE` commands. Once the remaining TTL drops below
+that threshold (or if `meta:{rkey}` has no TTL), it refreshes the secondary keys and `keys:{rkey}` in
+a pipelined batch followed by `meta:{rkey}`, falling back to a full pointer rebuild if the tracking
+set or any tracked key is missing.
 
 ### Record key generation
 
@@ -128,7 +137,7 @@ record and writes are idempotent (`src/BridgeBeats.Core/Infrastructure/Storage/R
 
 - **With an external id**: `album:{sanitizedUPC}` or `track:{sanitizedISRC}`. The id is sanitized to
   letters, digits, and hyphen and used directly — it is not hashed.
-- **Without an external id**: `metadata:{hash}`, where the hash is the first 16 characters of the
+- **Without a usable external id**: `metadata:{hash}`, where the hash is the first 16 characters of the
   lowercase base32 encoding of `SHA-256(title|artist|kind)`.
 
 The card id is the lowercase base32 encoding of `SHA-256(rkey)`, truncated to 32 characters, which

@@ -246,7 +246,7 @@ Key paths:
 - `./data/app/bridgebeats.db` — SQLite Identity store (users, API keys, encrypted Bluesky OAuth credentials and login state)
 - `./data/dp-keys/` — Data Protection key ring (losing these forces a session re-auth for all users)
 - `./data/pds/` — PDS repo SQLite databases, DID/key material, and blob store
-- `./data/redis/` — Redis AOF/RDB persistence (cache, queue, rate-limit, saga state)
+- `./data/redis/` — Redis AOF persistence (cache, queue, rate-limit, saga state). After upgrading from an older deployment that had standalone RDB snapshots enabled, any leftover `./data/redis/dump.rdb` file can be deleted once Redis is running cleanly on AOF.
 
 A concrete backup recipe (run from the deployment directory):
 

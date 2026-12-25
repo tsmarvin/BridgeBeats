@@ -371,9 +371,10 @@ public class RedisMediaLinkCacheTests {
 
     /// <summary>
     /// Verifies adding input links for a record already cached under the same URI skips both pointer
-    /// rewrites and TTL refreshes while <c>meta:{rkey}</c> is at or above half-life, refreshes TTLs
-    /// back near <see cref="CacheDays"/> once <c>meta:{rkey}</c> drops below half-life, and falls back
-    /// to a full pointer rebuild if a secondary key went missing below half-life.
+    /// rewrites and TTL refreshes while <c>meta:{rkey}</c> is at or above its 40%–60% refresh
+    /// threshold, refreshes TTLs back near <see cref="CacheDays"/> once <c>meta:{rkey}</c> drops
+    /// below the threshold, rebuilds missing pointers below the threshold, and force-repairs a
+    /// deleted <c>lookup:isrc:</c> pointer on a PDS fallback lookup even above the threshold.
     /// </summary>
     [TestMethod]
     [Timeout( 30000, CooperativeCancellation = true )]
@@ -395,37 +396,37 @@ public class RedisMediaLinkCacheTests {
         RedisValue metaBefore = await db.StringGetAsync( MetaKey );
         Assert.IsFalse( metaBefore.IsNullOrEmpty, "Meta key should exist after first write" );
 
-        // Lower only the ISRC key TTL to 5d while meta:{rkey} remains near 7d (>= 3.5d half-life)
+        // Lower only the ISRC key TTL to 5d while meta:{rkey} remains near 7d (> 60% max threshold = 4.2d)
         _ = await db.KeyExpireAsync( IsrcKey, TimeSpan.FromDays( 5 ) );
 
-        // Act 1 - Above half-life: must skip both pointer rewrite and TTL refresh
+        // Act 1 - Above refresh threshold: must skip both pointer rewrite and TTL refresh
         await _cache.AddInputLinksAsync( recordUri, result );
 
         // Assert 1 - Metadata JSON is untouched and ISRC key TTL was not refreshed back above 5d
-        RedisValue metaAfterAboveHalfLife = await db.StringGetAsync( MetaKey );
-        Assert.AreEqual( metaBefore.ToString( ), metaAfterAboveHalfLife.ToString( ),
-            "Metadata JSON must remain unchanged when skipping rewrite above half-life" );
-        TimeSpan? ttlAboveHalfLife = await db.KeyTimeToLiveAsync( IsrcKey );
-        Assert.IsNotNull( ttlAboveHalfLife, "ISRC key should still exist after above-half-life skip" );
-        Assert.IsLessThanOrEqualTo( TimeSpan.FromDays( 5 ), ttlAboveHalfLife.Value,
-            "ISRC TTL should not be refreshed while meta TTL is at or above half-life" );
+        RedisValue metaAfterAboveThreshold = await db.StringGetAsync( MetaKey );
+        Assert.AreEqual( metaBefore.ToString( ), metaAfterAboveThreshold.ToString( ),
+            "Metadata JSON must remain unchanged when skipping rewrite above refresh threshold" );
+        TimeSpan? ttlAboveThreshold = await db.KeyTimeToLiveAsync( IsrcKey );
+        Assert.IsNotNull( ttlAboveThreshold, "ISRC key should still exist after above-threshold skip" );
+        Assert.IsLessThanOrEqualTo( TimeSpan.FromDays( 5 ), ttlAboveThreshold.Value,
+            "ISRC TTL should not be refreshed while meta TTL is at or above refresh threshold" );
 
-        // Act 2 - Shorten meta:{rkey} and ISRC key below half-life (1d < 3.5d), then call AddInputLinksAsync
+        // Act 2 - Shorten meta:{rkey} and ISRC key below refresh threshold (1d < 40% min threshold = 2.8d)
         _ = await db.KeyExpireAsync( MetaKey, TimeSpan.FromDays( 1 ) );
         _ = await db.KeyExpireAsync( IsrcKey, TimeSpan.FromDays( 1 ) );
         await _cache.AddInputLinksAsync( recordUri, result );
 
         // Assert 2 - Metadata JSON is still not rewritten, while TTLs are refreshed back near CacheDays (7d)
-        RedisValue metaAfterBelowHalfLife = await db.StringGetAsync( MetaKey );
-        Assert.AreEqual( metaBefore.ToString( ), metaAfterBelowHalfLife.ToString( ),
-            "Metadata JSON must remain unchanged when refreshing TTLs below half-life" );
+        RedisValue metaAfterBelowThreshold = await db.StringGetAsync( MetaKey );
+        Assert.AreEqual( metaBefore.ToString( ), metaAfterBelowThreshold.ToString( ),
+            "Metadata JSON must remain unchanged when refreshing TTLs below refresh threshold" );
         TimeSpan? ttlRefreshed = await db.KeyTimeToLiveAsync( IsrcKey );
-        Assert.IsNotNull( ttlRefreshed, "ISRC key should exist after below-half-life refresh" );
+        Assert.IsNotNull( ttlRefreshed, "ISRC key should exist after below-threshold refresh" );
         Assert.IsGreaterThan( TimeSpan.FromDays( CacheDays - 1 ), ttlRefreshed.Value,
-            "ISRC key TTL should be refreshed back near CacheDays when meta TTL is below half-life" );
+            "ISRC key TTL should be refreshed back near CacheDays when meta TTL is below refresh threshold" );
 
-        // Act 3 - Delete a secondary key while meta:{rkey} is below half-life: batch EXPIRE detects
-        // the missing key and falls back to rebuilding the pointers
+        // Act 3 - Delete a secondary key while meta:{rkey} is below refresh threshold: batch EXPIRE
+        // detects the missing key and falls back to rebuilding the pointers
         _ = await db.KeyDeleteAsync( IsrcKey );
         _ = await db.KeyExpireAsync( MetaKey, TimeSpan.FromDays( 1 ) );
         await _cache.AddInputLinksAsync( recordUri, result );
@@ -437,6 +438,19 @@ public class RedisMediaLinkCacheTests {
         Assert.IsNotNull( rebuiltTtl );
         Assert.IsGreaterThan( TimeSpan.FromDays( CacheDays - 1 ), rebuiltTtl.Value,
             "Rebuilt secondary key should carry a fresh CacheDays TTL" );
+
+        // Act 4 - Delete ISRC key while meta:{rkey} still has ~7d TTL (> 60% threshold): PDS fallback
+        // lookup must force-rebuild and repair the missing lookup:isrc: pointer
+        _ = await db.KeyDeleteAsync( IsrcKey );
+        (MediaLinkResult cachedResult, string cachedUri, bool isStale)? fallbackLookup =
+            await _cache.TryGetCachedResultByISRCAsync( "SKIPTEST123" );
+
+        // Assert 4 - Fallback succeeded and repaired lookup:isrc:SKIPTEST123 in Redis
+        Assert.IsNotNull( fallbackLookup );
+        Assert.AreEqual( recordUri, fallbackLookup.Value.cachedUri );
+        RedisValue repairedIsrcValue = await db.StringGetAsync( IsrcKey );
+        Assert.AreEqual( recordUri, repairedIsrcValue.ToString( ),
+            "PDS fallback must repair missing ISRC pointer even when meta TTL is above refresh threshold" );
     }
 
     /// <summary>

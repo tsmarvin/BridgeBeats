@@ -1,4 +1,7 @@
+using System.Buffers.Binary;
 using System.Net;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using BridgeBeats.Contracts.DTOs;
 using BridgeBeats.Contracts.Enums;
@@ -72,6 +75,15 @@ public sealed partial class RedisMediaLinkCache : IMediaLinkCacheRepository {
     /// <summary>Prefix for the set tracking all keys written for an entry. Literal value: <c>"keys:"</c>.</summary>
     private const string KeysPrefix = "keys:";
 
+    /// <summary>Maximum permitted ATProto record-key length.</summary>
+    private const int MaxAtProtoRkeyLength = 512;
+
+    /// <summary>Minimum per-record TTL refresh threshold as a fraction of configured cache expiry (40%).</summary>
+    internal const double MinRefreshThresholdFraction = 0.40;
+
+    /// <summary>Maximum per-record TTL refresh threshold as a fraction of configured cache expiry (60%).</summary>
+    internal const double MaxRefreshThresholdFraction = 0.60;
+
     /// <summary>
     /// Initializes a new instance of the <see cref="RedisMediaLinkCache"/> class.
     /// </summary>
@@ -125,46 +137,48 @@ public sealed partial class RedisMediaLinkCache : IMediaLinkCacheRepository {
     /// <summary>
     /// Looks up a cached result by ISRC (track code).
     /// </summary>
-    /// <param name="isrc">The ISRC to look up; trimmed and upper-cased for the key.</param>
-    /// <returns>The result, its record URI, and a staleness flag, or null when not found.</returns>
+    /// <param name="isrc">The ISRC to look up; sanitized and upper-cased for the key.</param>
+    /// <returns>The result, its record URI, and a staleness flag, or null when not found or unusable.</returns>
     /// <remarks>
     /// On a Redis pointer miss this falls back to querying the PDS directly by external id, so a
     /// result present on the PDS but missing from Redis can still be found (and re-indexed).
     /// </remarks>
     public async Task<(MediaLinkResult result, string recordUri, bool isStale)?> TryGetCachedResultByISRCAsync( string isrc ) {
-        if (string.IsNullOrWhiteSpace( isrc )) { return null; }
+        if (!RecordKeyGenerator.TrySanitizeExternalId( isrc, out string sanitizedIsrc )) { return null; }
 
         IDatabase db = _redis.GetDatabase( );
-        string key = $"{LookupIsrcPrefix}{isrc.Trim().ToUpperInvariant()}";
+        string normalized = sanitizedIsrc.ToUpperInvariant( );
+        string key = $"{LookupIsrcPrefix}{normalized}";
 
         RedisValue recordUri = await db.StringGetAsync( key );
 
         // If not in Redis, try to generate the expected rkey and check PDS directly
         return recordUri.IsNullOrEmpty
-            ? await TryGetFromPdsByExternalIdAsync( isrc.Trim( ).ToUpperInvariant( ), false )
+            ? await TryGetFromPdsByExternalIdAsync( normalized, false )
             : await GetResultFromPdsAsync( recordUri.ToString( ) );
     }
 
     /// <summary>
     /// Looks up a cached result by UPC (album code).
     /// </summary>
-    /// <param name="upc">The UPC to look up; trimmed and upper-cased for the key.</param>
-    /// <returns>The result, its record URI, and a staleness flag, or null when not found.</returns>
+    /// <param name="upc">The UPC to look up; sanitized and upper-cased for the key.</param>
+    /// <returns>The result, its record URI, and a staleness flag, or null when not found or unusable.</returns>
     /// <remarks>
     /// On a Redis pointer miss this falls back to querying the PDS directly by external id, treating
     /// the lookup as an album.
     /// </remarks>
     public async Task<(MediaLinkResult result, string recordUri, bool isStale)?> TryGetCachedResultByUPCAsync( string upc ) {
-        if (string.IsNullOrWhiteSpace( upc )) { return null; }
+        if (!RecordKeyGenerator.TrySanitizeExternalId( upc, out string sanitizedUpc )) { return null; }
 
         IDatabase db = _redis.GetDatabase( );
-        string key = $"{LookupUpcPrefix}{upc.Trim().ToUpperInvariant()}";
+        string normalized = sanitizedUpc.ToUpperInvariant( );
+        string key = $"{LookupUpcPrefix}{normalized}";
 
         RedisValue recordUri = await db.StringGetAsync( key );
 
         // If not in Redis, try to generate the expected rkey and check PDS directly
         return recordUri.IsNullOrEmpty
-            ? await TryGetFromPdsByExternalIdAsync( upc.Trim( ).ToUpperInvariant( ), true )
+            ? await TryGetFromPdsByExternalIdAsync( normalized, true )
             : await GetResultFromPdsAsync( recordUri.ToString( ) );
     }
 
@@ -243,19 +257,22 @@ public sealed partial class RedisMediaLinkCache : IMediaLinkCacheRepository {
     /// <param name="cancellationToken">Token used to cancel the operation.</param>
     /// <returns>A task that completes when the Redis pointers have been (re)built.</returns>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="result"/> is null.</exception>
-    /// <exception cref="ArgumentException">Thrown when <paramref name="recordUri"/> is null, empty, or whitespace.</exception>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="recordUri"/> is null, empty, or whitespace, or when <paramref name="result"/> has no provider results.</exception>
     public async Task IndexResultAsync( MediaLinkResult result, string recordUri, CancellationToken cancellationToken = default ) {
         ArgumentNullException.ThrowIfNull( result );
         ArgumentException.ThrowIfNullOrWhiteSpace( recordUri );
+        if (result.Results.Count == 0) {
+            throw new ArgumentException( "MediaLinkResult must contain at least one provider result", nameof( result ) );
+        }
 
         try {
-            string rkey = RecordKeyGenerator.GenerateRkey( result );
+            string rkey = ResolveRkey( recordUri, result );
 
             // Remove old lookup keys before adding new ones (explicit cleanup on refresh)
             await RemoveExistingLookupKeysAsync( rkey );
 
-            // Add lookup indices to Redis
-            await AddInputLinksAsync( recordUri, result );
+            // Add lookup indices to Redis, bypassing meta TTL gating on explicit re-index
+            await AddInputLinksCoreAsync( recordUri, result, forceRebuild: true );
 
             if (_logger.IsEnabled( LogLevel.Information )) {
                 string sanitizedRkey = rkey.SanitizeForLogging( );
@@ -275,20 +292,37 @@ public sealed partial class RedisMediaLinkCache : IMediaLinkCacheRepository {
     /// <param name="result">The result whose links, ids, and metadata become pointers.</param>
     /// <returns>A task that completes once all pointers and bookkeeping keys are written.</returns>
     /// <remarks>
-    /// Writes a <c>lookup:card:</c> pointer, URL pointers for every input and provider URL,
-    /// ISRC/UPC pointers from each provider's external id, title/artist metadata pointers,
+    /// Extracts the authoritative <c>rkey</c> from three-segment <c>at://{did}/{collection}/{rkey}</c>
+    /// URIs (falling back to <see cref="RecordKeyGenerator.GenerateRkey(MediaLinkResult)"/> otherwise),
+    /// then writes a <c>lookup:card:</c> pointer, URL pointers for every input and provider URL,
+    /// sanitized ISRC/UPC pointers using each provider's own album flag, title/artist metadata pointers,
     /// provider-id pointers, the <c>keys:{rkey}</c> tracking set, and finally the <c>meta:{rkey}</c>
     /// bookkeeping record as the commit marker. All written keys are recorded in <c>keys:{rkey}</c>
     /// so they can be refreshed or removed as a unit, and all share the configured cache-day TTL.
     /// When an entry for the same record already exists, pointer writes are skipped if the remaining
-    /// TTL is at or above half of the configured cache window; otherwise secondary TTLs are refreshed
-    /// in a batch before <c>meta:{rkey}</c>, falling back to a full pointer rebuild if the tracking
-    /// set or any tracked key is missing. This is the same method the Maintenance worker calls to
-    /// rebuild Redis from the PDS.
+    /// TTL is at or above the record's deterministic 40%–60% refresh threshold; otherwise secondary
+    /// TTLs are refreshed in a batch before <c>meta:{rkey}</c>, falling back to a full pointer rebuild
+    /// if the tracking set or any tracked key is missing. This is the same method the Maintenance
+    /// worker calls to rebuild Redis from the PDS.
     /// </remarks>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="result"/> is null.</exception>
     /// <exception cref="ArgumentException">Thrown when <paramref name="recordUri"/> is blank or the result has no provider results.</exception>
-    public async Task AddInputLinksAsync( string recordUri, MediaLinkResult result ) {
+    public Task AddInputLinksAsync( string recordUri, MediaLinkResult result )
+        => AddInputLinksCoreAsync( recordUri, result, forceRebuild: false );
+
+    /// <summary>
+    /// Core implementation of <see cref="AddInputLinksAsync"/> with an optional
+    /// <paramref name="forceRebuild"/> flag that bypasses the <c>meta:{rkey}</c> TTL short-circuit when
+    /// repairing a missed pointer from the PDS or explicitly re-indexing a freshly stored record.
+    /// </summary>
+    /// <param name="recordUri">The PDS record URI the pointers should reference.</param>
+    /// <param name="result">The result whose links, ids, and metadata become pointers.</param>
+    /// <param name="forceRebuild">
+    /// <see langword="true"/> to unconditionally write all pointers even if <c>meta:{rkey}</c> already
+    /// exists above its refresh threshold; <see langword="false"/> to apply bootstrap TTL gating.
+    /// </param>
+    /// <returns>A task that completes once all pointers and bookkeeping keys are written or refreshed.</returns>
+    private async Task AddInputLinksCoreAsync( string recordUri, MediaLinkResult result, bool forceRebuild ) {
         ArgumentNullException.ThrowIfNull( result );
         if (string.IsNullOrWhiteSpace( recordUri )) {
             throw new ArgumentException( "Record URI cannot be null or empty", nameof( recordUri ) );
@@ -300,35 +334,37 @@ public sealed partial class RedisMediaLinkCache : IMediaLinkCacheRepository {
 
         try {
             IDatabase db = _redis.GetDatabase( );
-            string rkey = RecordKeyGenerator.GenerateRkey( result );
+            string rkey = ResolveRkey( recordUri, result );
             string cardId = RecordKeyGenerator.GenerateCardId( rkey );
             TimeSpan expiry = TimeSpan.FromDays( _cacheDays );
-            bool isAlbum = result.Results.Values.First( ).IsAlbum ?? false;
-
-            // Check if this record already exists in cache with the same RecordUri.
-            // If remaining TTL is still at or above half-life, skip all writes; otherwise refresh
-            // TTLs in a batch, falling through to a full rebuild if any tracked key is missing.
             string metaKey = $"{MetaPrefix}{rkey}";
-            RedisValueWithExpiry existingMetaEntry = await db.StringGetWithExpiryAsync( metaKey );
-            if (!existingMetaEntry.Value.IsNullOrEmpty) {
-                CacheEntryMetadata? existingMeta = JsonSerializer.Deserialize<CacheEntryMetadata>(
-                    existingMetaEntry.Value.ToString( ),
-                    _jsonOptions
-                );
 
-                if (existingMeta?.RecordUri == recordUri) {
-                    TimeSpan refreshThreshold = TimeSpan.FromTicks( expiry.Ticks / 2 );
-                    if (existingMetaEntry.Expiry is { } remaining && remaining >= refreshThreshold) {
-                        return;
-                    }
+            if (!forceRebuild) {
+                // Check if this record already exists in cache with the same RecordUri.
+                // If remaining TTL is still at or above this rkey's deterministic 40%–60% refresh
+                // threshold, skip all writes; otherwise refresh TTLs in a batch, falling through to
+                // a full rebuild if any tracked key is missing.
+                RedisValueWithExpiry existingMetaEntry = await db.StringGetWithExpiryAsync( metaKey );
+                if (!existingMetaEntry.Value.IsNullOrEmpty) {
+                    CacheEntryMetadata? existingMeta = JsonSerializer.Deserialize<CacheEntryMetadata>(
+                        existingMetaEntry.Value.ToString( ),
+                        _jsonOptions
+                    );
 
-                    bool allRefreshed = await RefreshTtlForRkeyAsync( db, rkey, metaKey, expiry );
-                    if (allRefreshed) {
-                        if (_logger.IsEnabled( LogLevel.Debug )) {
-                            string sanitizedRkey = rkey.SanitizeForLogging( );
-                            LogCacheEntryExists( _logger, sanitizedRkey );
+                    if (existingMeta?.RecordUri == recordUri) {
+                        TimeSpan refreshThreshold = ComputeRefreshThreshold( rkey, expiry );
+                        if (existingMetaEntry.Expiry is { } remaining && remaining >= refreshThreshold) {
+                            return;
                         }
-                        return;
+
+                        bool allRefreshed = await RefreshTtlForRkeyAsync( db, rkey, metaKey, expiry );
+                        if (allRefreshed) {
+                            if (_logger.IsEnabled( LogLevel.Debug )) {
+                                string sanitizedRkey = rkey.SanitizeForLogging( );
+                                LogCacheEntryExists( _logger, sanitizedRkey );
+                            }
+                            return;
+                        }
                     }
                 }
             }
@@ -357,10 +393,10 @@ public sealed partial class RedisMediaLinkCache : IMediaLinkCacheRepository {
 
             // Store external ID lookups and metadata lookups
             foreach (MusicLookupResult lookupResult in result.Results.Values) {
-                // External ID (ISRC or UPC)
-                if (!string.IsNullOrWhiteSpace( lookupResult.ExternalId )) {
-                    string prefix = isAlbum ? LookupUpcPrefix : LookupIsrcPrefix;
-                    string externalIdKey = $"{prefix}{lookupResult.ExternalId.Trim().ToUpperInvariant()}";
+                // External ID (ISRC or UPC) - skip unsanitizable IDs and honor per-provider album kind
+                if (RecordKeyGenerator.TrySanitizeExternalId( lookupResult.ExternalId, out string sanitizedExternalId )) {
+                    string prefix = lookupResult.IsAlbum == true ? LookupUpcPrefix : LookupIsrcPrefix;
+                    string externalIdKey = $"{prefix}{sanitizedExternalId.ToUpperInvariant( )}";
                     _ = await db.StringSetAsync( externalIdKey, recordUri, expiry );
                     allKeys.Add( externalIdKey );
                 }
@@ -425,6 +461,77 @@ public sealed partial class RedisMediaLinkCache : IMediaLinkCacheRepository {
             LogAddInputLinksError( _logger, ex );
             throw;
         }
+    }
+
+    /// <summary>
+    /// Extracts the authoritative record key (<c>rkey</c>) from a well-formed AT-URI
+    /// (<c>at://{did}/{collection}/{rkey}</c>), falling back to
+    /// <see cref="RecordKeyGenerator.GenerateRkey(MediaLinkResult)"/> when the URI does not match
+    /// that three-segment shape or the extracted rkey exceeds 512 characters or contains
+    /// whitespace, <c>'?'</c>, or <c>'#'</c>.
+    /// </summary>
+    /// <param name="recordUri">The PDS record URI being indexed.</param>
+    /// <param name="result">The media-link result used as fallback when <paramref name="recordUri"/> is not a valid three-segment AT-URI.</param>
+    /// <returns>The extracted or generated record key.</returns>
+    private static string ResolveRkey( string recordUri, MediaLinkResult result ) {
+        const string AtUriPrefix = "at://";
+        string trimmedUri = recordUri.Trim( );
+        if (trimmedUri.StartsWith( AtUriPrefix, StringComparison.Ordinal )) {
+            string[] segments = trimmedUri[AtUriPrefix.Length..].Split( '/' );
+            if (segments.Length == 3
+                && IsValidUriSegment( segments[0] )
+                && IsValidUriSegment( segments[1] )
+                && IsValidExtractedRkey( segments[2] )) {
+                return segments[2];
+            }
+        }
+
+        return RecordKeyGenerator.GenerateRkey( result );
+    }
+
+    /// <summary>
+    /// Checks that an AT-URI authority or collection segment is non-empty and contains no
+    /// whitespace, query (<c>'?'</c>), or fragment (<c>'#'</c>) delimiters.
+    /// </summary>
+    /// <param name="segment">The URI segment to inspect.</param>
+    /// <returns><see langword="true"/> when the segment is non-empty and delimiter-free.</returns>
+    private static bool IsValidUriSegment( string segment )
+        => segment.Length > 0 && !segment.Any( static c => char.IsWhiteSpace( c ) || c is '?' or '#' );
+
+    /// <summary>
+    /// Checks that an extracted AT-URI record key fits within 512 characters and contains no
+    /// whitespace, query (<c>'?'</c>), or fragment (<c>'#'</c>) delimiters.
+    /// </summary>
+    /// <param name="rkey">The candidate rkey segment.</param>
+    /// <returns><see langword="true"/> when <paramref name="rkey"/> has length 1..512 and is delimiter-free.</returns>
+    private static bool IsValidExtractedRkey( string rkey )
+        => rkey.Length is > 0 and <= MaxAtProtoRkeyLength
+            && !rkey.Any( static c => char.IsWhiteSpace( c ) || c is '?' or '#' );
+
+    /// <summary>
+    /// Computes a deterministic per-record TTL refresh threshold uniformly distributed across
+    /// <c>[0.40 * expiry, 0.60 * expiry]</c> using a SHA-256 hash of <paramref name="rkey"/>, so
+    /// periodic bootstrap passes spread <c>EXPIRE</c> refreshes evenly across runs instead of
+    /// synchronizing every entry onto a single pass.
+    /// </summary>
+    /// <param name="rkey">The record key to hash.</param>
+    /// <param name="expiry">The full configured cache TTL.</param>
+    /// <returns>The remaining-TTL threshold below which the entry should be refreshed.</returns>
+    internal static TimeSpan ComputeRefreshThreshold( string rkey, TimeSpan expiry ) {
+        ArgumentNullException.ThrowIfNull( rkey );
+
+        long minTicks = (long)Math.Ceiling( expiry.Ticks * MinRefreshThresholdFraction );
+        long maxTicks = (long)Math.Floor( expiry.Ticks * MaxRefreshThresholdFraction );
+        if (maxTicks <= minTicks) {
+            return TimeSpan.FromTicks( minTicks );
+        }
+
+        byte[] hash = SHA256.HashData( Encoding.UTF8.GetBytes( rkey ) );
+        uint sample = BinaryPrimitives.ReadUInt32LittleEndian( hash );
+        double ratio = sample / (double)uint.MaxValue;
+        double fraction = MinRefreshThresholdFraction + ((MaxRefreshThresholdFraction - MinRefreshThresholdFraction) * ratio);
+        long thresholdTicks = Math.Clamp( (long)Math.Round( expiry.Ticks * fraction ), minTicks, maxTicks );
+        return TimeSpan.FromTicks( thresholdTicks );
     }
 
     /// <summary>
@@ -528,8 +635,9 @@ public sealed partial class RedisMediaLinkCache : IMediaLinkCacheRepository {
 
             MediaLinkResult? pdsResult = await _atprotoStorage.GetMediaLinkResultAsync( recordUri );
             if (pdsResult != null) {
-                // Populate Redis cache for future lookups
-                await AddInputLinksAsync( recordUri, pdsResult );
+                // Populate Redis cache for future lookups, forcing a full pointer write so the
+                // missed lookup:isrc: or lookup:upc: pointer is repaired even if meta:{rkey} exists.
+                await AddInputLinksCoreAsync( recordUri, pdsResult, forceRebuild: true );
                 return CheckRecordFreshness( pdsResult, recordUri );
             }
         } catch (Exception ex) {

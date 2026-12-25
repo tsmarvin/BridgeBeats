@@ -43,17 +43,7 @@ public partial class OpenGraphCardController(
     /// </returns>
     [HttpGet( "{id}" )]
     public async Task<IActionResult> Card( string id ) {
-        MediaLinkResult? result = _cardService.GetResult( id );
-
-        // Fallback to persistent cache if not in memory
-        if (result == null && _cacheRepository != null) {
-            (MediaLinkResult result, string recordUri, bool isStale)? cached = await _cacheRepository.TryGetCachedResultByCardIdAsync( id );
-            if (cached.HasValue) {
-                result = cached.Value.result;
-                // Repopulate in-memory store for subsequent requests
-                _ = _cardService.StoreResult( result );
-            }
-        }
+        (MediaLinkResult? result, string? atProtoUri) = await ResolveCardAsync( id );
 
         if (result == null) {
             return NotFound( "Card not found or expired" );
@@ -62,9 +52,7 @@ public partial class OpenGraphCardController(
         Dictionary<string, string> metadata = result.ToOpenGraphMetadata( );
         ViewBag.Metadata = metadata;
         ViewBag.Domain = _cardService.Domain;
-
-        // Try to get ATProto URI from cache
-        ViewBag.ATProtoUri = await GetATProtoUriFromCache( result );
+        ViewBag.ATProtoUri = atProtoUri;
 
         return View( result );
     }
@@ -103,17 +91,7 @@ public partial class OpenGraphCardController(
     /// <param name="useQrCode">Whether to generate and include a QR-code data URI in the view model.</param>
     /// <returns>The embed view on success; <c>404 Not Found</c> when the card or its results are unavailable.</returns>
     private async Task<IActionResult> RenderEmbed( string id, bool useQrCode ) {
-        MediaLinkResult? result = _cardService.GetResult( id );
-
-        // Fallback to persistent cache if not in memory
-        if (result == null && _cacheRepository != null) {
-            (MediaLinkResult result, string recordUri, bool isStale)? cached = await _cacheRepository.TryGetCachedResultByCardIdAsync( id );
-            if (cached.HasValue) {
-                result = cached.Value.result;
-                // Repopulate in-memory store for subsequent requests
-                _ = _cardService.StoreResult( result );
-            }
-        }
+        (MediaLinkResult? result, string? atProtoUri) = await ResolveCardAsync( id );
 
         if (result == null) {
             return NotFound( "Card not found or expired" );
@@ -126,9 +104,6 @@ public partial class OpenGraphCardController(
         if (primaryResult == null) {
             return NotFound( "No results found" );
         }
-
-        // Try to get ATProto URI from cache
-        string? atProtoUri = await GetATProtoUriFromCache( result );
 
         string cardUrl = $"https://{_cardService.Domain}/card/{id}";
 
@@ -149,6 +124,28 @@ public partial class OpenGraphCardController(
         };
 
         return View( "Embed", viewModel );
+    }
+
+    /// <summary>
+    /// Reuses the stored URI for a recovered card and resolves it separately only when absent. Historical records
+    /// can lack the metadata needed to regenerate their original key or resolve their URI.
+    /// </summary>
+    /// <param name="id">The card id from the shared link.</param>
+    /// <returns>The result and its ATProto URI when available, or two nulls for an unknown card.</returns>
+    private async Task<(MediaLinkResult? Result, string? RecordUri)> ResolveCardAsync( string id ) {
+        MediaLinkResult? result = _cardService.GetResult( id );
+        if (result is not null) {
+            return (result, _cardService.GetRecordUri( id ) ?? await GetATProtoUriFromCache( result ));
+        }
+
+        if (_cacheRepository is null) { return default; }
+
+        (MediaLinkResult result, string recordUri, bool isStale)? cached = await _cacheRepository.TryGetCachedResultByCardIdAsync( id );
+        if (cached is null) { return default; }
+
+        result = cached.Value.result;
+        _ = _cardService.StoreResult( result, id, cached.Value.recordUri );
+        return (result, cached.Value.recordUri);
     }
 
     /// <summary>

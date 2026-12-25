@@ -17,7 +17,8 @@ namespace BridgeBeats.Core.Infrastructure.Storage;
 public static class RecordKeyGenerator {
 
     /// <summary>
-    /// Retains ASCII letters, digits, and hyphens from a provider's external id for use in a record key.
+    /// Retains ASCII letters, digits, and hyphens from a provider's external id and uppercases
+    /// the letters so case variants produce the same record key.
     /// </summary>
     /// <param name="externalId">The raw ISRC or UPC, or <see langword="null"/> when missing.</param>
     /// <param name="sanitizedId">The usable id without a prefix, or an empty string on failure.</param>
@@ -25,7 +26,25 @@ public static class RecordKeyGenerator {
     /// <see langword="true"/> when the sanitized id contains an ASCII letter or digit and fits in
     /// the 506 characters available after the <c>track:</c> or <c>album:</c> prefix.
     /// </returns>
-    public static bool TrySanitizeExternalId( string? externalId, out string sanitizedId ) {
+    public static bool TrySanitizeExternalId( string? externalId, out string sanitizedId )
+        => TrySanitizeExternalIdCore( externalId, out sanitizedId, preserveCase: false );
+
+    /// <summary>
+    /// Applies the same rules as <see cref="TrySanitizeExternalId"/> while preserving ASCII
+    /// letter case for lookups of historical record keys.
+    /// </summary>
+    /// <param name="externalId">The raw ISRC or UPC, or <see langword="null"/> when missing.</param>
+    /// <param name="sanitizedId">The case-preserved id without a prefix, or an empty string on failure.</param>
+    /// <returns><see langword="true"/> if the filtered id has an ASCII letter or digit and at most 506 characters.</returns>
+    public static bool TrySanitizeExternalIdPreservingCase( string? externalId, out string sanitizedId )
+        => TrySanitizeExternalIdCore( externalId, out sanitizedId, preserveCase: true );
+
+    /// <summary>Filters and bounds external ids for both canonical keys and historical lookups.</summary>
+    /// <param name="externalId">The raw external id.</param>
+    /// <param name="sanitizedId">The filtered id, or an empty string on failure.</param>
+    /// <param name="preserveCase">Whether to keep the original case of ASCII letters.</param>
+    /// <returns><see langword="true"/> when the id is usable in a record key.</returns>
+    private static bool TrySanitizeExternalIdCore( string? externalId, out string sanitizedId, bool preserveCase ) {
         sanitizedId = string.Empty;
         if (string.IsNullOrWhiteSpace( externalId )) { return false; }
 
@@ -41,7 +60,7 @@ public static class RecordKeyGenerator {
             }
 
             if (sb.Length == MaxSanitizedIdLength) { return false; }
-            _ = sb.Append( c );
+            _ = sb.Append( preserveCase ? c : char.ToUpperInvariant( c ) );
         }
 
         if (!hasLetterOrDigit) { return false; }
@@ -137,7 +156,7 @@ public static class RecordKeyGenerator {
     /// <summary>
     /// Generates an external-id-based rkey of the form <c>album:{id}</c> or <c>track:{id}</c>.
     /// </summary>
-    /// <param name="externalId">The provider external id (a UPC or ISRC). Only ASCII letters, digits, and hyphens are retained.</param>
+    /// <param name="externalId">The provider UPC or ISRC. ASCII letters are uppercased, digits and hyphens retained, and other characters removed.</param>
     /// <param name="isAlbum">When <see langword="true"/>, the key uses the <c>album</c> prefix (UPC); otherwise <c>track</c> (ISRC).</param>
     /// <returns>The rkey <c>{album|track}:{sanitizedId}</c>.</returns>
     /// <exception cref="ArgumentException">Thrown when <paramref name="externalId"/> is null, contains no ASCII letter or digit, or exceeds 506 characters after sanitization.</exception>

@@ -147,7 +147,8 @@ public static class Program {
     /// (default 5).
     /// </returns>
     /// <exception cref="InvalidOperationException">
-    /// Thrown when any of the required ATProto credentials are missing or blank.
+    /// Thrown when required ATProto credentials are missing or blank, cache retention or the bootstrap
+    /// interval is nonpositive, or the interval reaches the minimum cache refresh threshold.
     /// </exception>
     internal static (string AtProtoIdentifier, string AtProtoPassword, string AtProtoUserDID,
         string AtProtoPdsUri, int CacheDays, int BootstrapIntervalHours,
@@ -159,11 +160,11 @@ public static class Program {
         string? atProtoUserDID = builder.Configuration["BridgeBeats:ATProtoUserDID"];
         string atProtoPdsUri = builder.Configuration["BridgeBeats:ATProtoPdsUri"]
             ?? "https://pds.bridgebeats.link";
-        int cacheDays = builder.Configuration.GetValue("BridgeBeats:CacheDays", 30);
-        int bootstrapIntervalHours = builder.Configuration.GetValue("BridgeBeats:BootstrapIntervalHours", 6);
-        int refreshIntervalHours = builder.Configuration.GetValue("BridgeBeats:RefreshIntervalHours", 6);
-        int maxRecordsPerRun = builder.Configuration.GetValue("BridgeBeats:MaxRecordsPerRun", 500);
-        int refreshRetryMinutes = builder.Configuration.GetValue("BridgeBeats:RefreshRetryMinutes", 5);
+        int cacheDays = builder.Configuration.GetValue( "BridgeBeats:CacheDays", 30 );
+        int bootstrapIntervalHours = builder.Configuration.GetValue( "BridgeBeats:BootstrapIntervalHours", 6 );
+        int refreshIntervalHours = builder.Configuration.GetValue( "BridgeBeats:RefreshIntervalHours", 6 );
+        int maxRecordsPerRun = builder.Configuration.GetValue( "BridgeBeats:MaxRecordsPerRun", 500 );
+        int refreshRetryMinutes = builder.Configuration.GetValue( "BridgeBeats:RefreshRetryMinutes", 5 );
 
         if (string.IsNullOrWhiteSpace( atProtoIdentifier ) ||
             string.IsNullOrWhiteSpace( atProtoPassword ) ||
@@ -176,6 +177,25 @@ public static class Program {
 
         // Validate DID format (must start with did:plc: or did:web:)
         ATProtoUriHelper.ValidateDid( atProtoUserDID, "BridgeBeats:ATProtoUserDID" );
+
+        if (cacheDays <= 0) {
+            throw new InvalidOperationException( "BridgeBeats:CacheDays must be greater than zero." );
+        }
+
+        if (bootstrapIntervalHours <= 0) {
+            throw new InvalidOperationException( "BridgeBeats:BootstrapIntervalHours must be greater than zero." );
+        }
+
+        // RedisMediaLinkCache can skip a record with exactly 40% of its lifetime remaining.
+        // The next bootstrap pass must run before even that record can expire.
+        double minimumRefreshHours = cacheDays * 24.0 * RedisMediaLinkCache.MinRefreshThresholdFraction;
+        if (bootstrapIntervalHours >= minimumRefreshHours) {
+            throw new InvalidOperationException(
+                $"BridgeBeats:BootstrapIntervalHours ({bootstrapIntervalHours}) must be less than {minimumRefreshHours:0.#} hours " +
+                $"to meet the 40% minimum refresh threshold for BridgeBeats:CacheDays ({cacheDays}). " +
+                "Shorten the bootstrap interval or increase cache retention."
+            );
+        }
 
         return (atProtoIdentifier, atProtoPassword, atProtoUserDID, atProtoPdsUri, cacheDays,
             bootstrapIntervalHours, refreshIntervalHours, maxRecordsPerRun, refreshRetryMinutes);

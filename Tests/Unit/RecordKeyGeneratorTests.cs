@@ -23,10 +23,28 @@ namespace BridgeBeats.Tests.Unit {
         [DataRow( "  ", "" )]
         [DataRow( "---", "" )]
         [DataRow( "!!!é音１２", "" )]
-        [DataRow( " US-rc!12é音 ", "US-rc12" )]
+        [DataRow( " US-rc!12é音 ", "US-RC12" )]
         [DataRow( "-0-", "-0-" )]
         public void TrySanitizeExternalId_FiltersCharactersAndReportsUsability( string? externalId, string expected ) {
             bool usable = RecordKeyGenerator.TrySanitizeExternalId( externalId, out string sanitizedId );
+
+            Assert.AreEqual( expected.Length > 0, usable );
+            Assert.AreEqual( expected, sanitizedId );
+        }
+
+        /// <summary>Historical lookups keep the original case of retained ASCII letters.</summary>
+        /// <param name="externalId">The raw provider id.</param>
+        /// <param name="expected">The case-preserved id, or an empty string on failure.</param>
+        [TestMethod]
+        [DataRow( null, "" )]
+        [DataRow( "  ", "" )]
+        [DataRow( "---", "" )]
+        [DataRow( "!!!é音１２", "" )]
+        [DataRow( " US-rc!12é音 ", "US-rc12" )]
+        [DataRow( "usrc12345678", "usrc12345678" )]
+        [DataRow( "-0-", "-0-" )]
+        public void TrySanitizeExternalIdPreservingCase_FiltersWithoutChangingCase( string? externalId, string expected ) {
+            bool usable = RecordKeyGenerator.TrySanitizeExternalIdPreservingCase( externalId, out string sanitizedId );
 
             Assert.AreEqual( expected.Length > 0, usable );
             Assert.AreEqual( expected, sanitizedId );
@@ -41,6 +59,30 @@ namespace BridgeBeats.Tests.Unit {
             Assert.AreEqual( maxLengthId, validId );
             Assert.IsFalse( RecordKeyGenerator.TrySanitizeExternalId( maxLengthId + "-", out string invalidId ) );
             Assert.AreEqual( string.Empty, invalidId );
+
+            Assert.IsTrue( RecordKeyGenerator.TrySanitizeExternalIdPreservingCase( maxLengthId + "!", out validId ) );
+            Assert.AreEqual( maxLengthId, validId );
+            Assert.IsFalse( RecordKeyGenerator.TrySanitizeExternalIdPreservingCase( maxLengthId + "-", out invalidId ) );
+            Assert.AreEqual( string.Empty, invalidId );
+        }
+
+        /// <summary>All record-key entry points canonicalize the external id and preserve leading zeros.</summary>
+        /// <param name="externalId">The provider's unfiltered id.</param>
+        /// <param name="isAlbum">Whether the id identifies an album.</param>
+        /// <param name="expected">The canonical record key.</param>
+        [TestMethod]
+        [DataRow( " us!rc12345678 ", false, "track:USRC12345678" )]
+        [DataRow( "uS-Rc12345678", false, "track:US-RC12345678" )]
+        [DataRow( "upc-123", true, "album:UPC-123" )]
+        [DataRow( "012345678905", true, "album:012345678905" )]
+        public void GenerateRkey_CanonicalizesExternalId( string externalId, bool isAlbum, string expected ) {
+            MediaLinkResult result = new( );
+            result.Results[SupportedProviders.Spotify] = new MusicLookupResult { ExternalId = externalId, IsAlbum = isAlbum };
+
+            Assert.AreEqual( expected, RecordKeyGenerator.GenerateRkey( externalId, isAlbum ) );
+            Assert.AreEqual( expected, RecordKeyGenerator.GenerateRkey( result ) );
+            Assert.IsTrue( RecordKeyGenerator.TryGenerateRkey( result, out string rkey ) );
+            Assert.AreEqual( expected, rkey );
         }
 
         /// <summary>A provider needs a usable id or at least one nonblank metadata field.</summary>

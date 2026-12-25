@@ -639,14 +639,14 @@ namespace BridgeBeats.Core.Domain.Providers.Spotify {
         /// <param name="albumId">The Spotify album id whose tracks to scan.</param>
         /// <param name="sanitizedSongTitle">The target song title, already sanitized, to match against.</param>
         /// <returns>
-        /// The matched track (fully populated when the per-track fetch succeeds, otherwise a lightweight
-        /// result), or <see langword="null"/> when no track matches across all pages.
+        /// The full track when identifiable, otherwise the matched album listing, or
+        /// <see langword="null"/> when no usable match exists.
         /// </returns>
         private async Task<MusicLookupResult?> ParseAlbumTrackListsAsync(
             string albumId,
             string sanitizedSongTitle
         ) {
-            string? body = await NewMusicApiRequest(SpotifyLinkParser.GetAlbumTracksURI(albumId), LookupRequestType.AlbumTrackLookup);
+            string? body = await NewMusicApiRequest( SpotifyLinkParser.GetAlbumTracksURI( albumId ), LookupRequestType.AlbumTrackLookup );
             if (body == null) { return null; }
 
             do {
@@ -657,35 +657,15 @@ namespace BridgeBeats.Core.Domain.Providers.Spotify {
                     if (string.IsNullOrWhiteSpace( track.Name )) { continue; }
 
                     if (SanitizeSongTitle( track.Name ).Equals( sanitizedSongTitle, StringComparison.InvariantCultureIgnoreCase )) {
-
                         string? trackBody = await NewMusicApiRequest( SpotifyLinkParser.GetTrackIdURI( track.Id ), LookupRequestType.SongIdLookup );
-
-                        // This shouldn't happen, but if we cant fetch full track details, return simplified track data
-                        if (trackBody == null) {
-                            MusicLookupResult simplifiedResult = new( ) {
-                                Artist = GetArtistName( track.Artists ),
-                                Title = track.Name ?? string.Empty,
-                                ExternalId = string.Empty,
-                                URL = track.ExternalUrls?.Spotify ?? string.Empty,
-                                IsAlbum = false
-                            };
-                            return RecordKeyGenerator.HasUsableIdentity( simplifiedResult ) ? simplifiedResult : null;
+                        SpotifyTrack? fullTrack = null;
+                        if (!string.IsNullOrWhiteSpace( trackBody )) {
+                            fullTrack = JsonSerializer.Deserialize<SpotifyTrack>( trackBody, SerializerOptions );
+                            if (fullTrack is null) {
+                                LogDeserializeTrackFailed( Logger, LookupRequestType.SongIdLookup );
+                            }
                         }
-
-                        SpotifyTrack? fullTrack = JsonSerializer.Deserialize<SpotifyTrack>( trackBody );
-                        if (fullTrack == null) {
-                            LogDeserializeTrackFailed( Logger, LookupRequestType.SongIdLookup );
-                            return null;
-                        }
-                        MusicLookupResult result = new( ) {
-                            Artist = GetArtistName( fullTrack.Artists ),
-                            Title = fullTrack.Name ?? string.Empty,
-                            ExternalId = fullTrack.ExternalIds?.Isrc ?? string.Empty,
-                            URL = fullTrack.ExternalUrls?.Spotify ?? string.Empty,
-                            ArtUrl = GetArtUrl( fullTrack.Album?.Images ),
-                            IsAlbum = false
-                        };
-                        return RecordKeyGenerator.HasUsableIdentity( result ) ? result : null;
+                        return MapAlbumTrack( track, fullTrack );
                     }
                 }
 
@@ -695,6 +675,24 @@ namespace BridgeBeats.Core.Domain.Providers.Spotify {
             } while (body != null);
 
             return null;
+        }
+
+        /// <summary>Prefers full track details while retaining a title match when Spotify returns only a stub.</summary>
+        /// <param name="track">The matching track from the album listing.</param>
+        /// <param name="fullTrack">The full track, if available.</param>
+        /// <returns>The first identifiable result, or <see langword="null"/> if both responses lack identity.</returns>
+        internal MusicLookupResult? MapAlbumTrack( SpotifyTrackSimplified track, SpotifyTrack? fullTrack ) {
+            if (fullTrack is not null && MapTrack( fullTrack, isPrimary: false ) is { } result) {
+                return result;
+            }
+
+            MusicLookupResult simplifiedResult = new( ) {
+                Artist = GetArtistName( track.Artists ),
+                Title = track.Name ?? string.Empty,
+                URL = track.ExternalUrls?.Spotify ?? string.Empty,
+                IsAlbum = false
+            };
+            return RecordKeyGenerator.HasUsableIdentity( simplifiedResult ) ? simplifiedResult : null;
         }
 
         /// <summary>

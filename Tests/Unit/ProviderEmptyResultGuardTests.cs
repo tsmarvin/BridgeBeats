@@ -9,6 +9,7 @@ using BridgeBeats.Contracts.Interfaces;
 using BridgeBeats.Contracts.Records;
 using BridgeBeats.Core.Domain.Providers.AppleMusic;
 using BridgeBeats.Core.Domain.Providers.Spotify;
+using BridgeBeats.Core.Domain.Providers.Spotify.Models;
 using BridgeBeats.Core.Domain.Providers.Tidal;
 using BridgeBeats.Core.Infrastructure.Storage;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -379,22 +380,58 @@ public sealed class ProviderEmptyResultGuardTests {
         factory.Verify( item => item.CreateClient( "spotify-api" ), Times.Exactly( responses.Length ) );
     }
 
-    /// <summary>A matching track in an album list cannot turn an empty full response into a hit.</summary>
+    /// <summary>An unusable full track preserves the title, artist and URL from the matched album listing.</summary>
+    /// <param name="fullTrack">The response from Spotify's individual track endpoint.</param>
     /// <returns>A task that completes after the artist, album, and track lookups.</returns>
     [TestMethod]
-    public async Task SpotifyTitleSearch_EmptyFullTrack_ReturnsNull( ) {
+    [DataRow( """{"id":"track"}""" )]
+    [DataRow( """{"id":"track","name":" ","external_ids":{"isrc":"---"}}""" )]
+    [DataRow( "null" )]
+    [DataRow( "" )]
+    [DataRow( "  \t\r\n  " )]
+    public async Task SpotifyTitleSearch_EmptyFullTrack_ReturnsMatchedSimplifiedTrack( string fullTrack ) {
         string[] responses = [
             """{"artists":{"items":[{"id":"artist","name":"Artist"}]}}""",
             """{"items":[{"id":"album","name":"Album"}]}""",
-            """{"items":[{"id":"track","name":"Track"}]}""",
-            """{"id":"track"}"""
+            """
+            {"items":[{"id":"track","name":"Track","artists":[{"id":"artist","name":"Artist"}],
+              "external_urls":{"spotify":"https://open.spotify.com/track/track"}}]}
+            """,
+            fullTrack
         ];
         Mock<IHttpClientFactory> factory = CreateFactory( "spotify-api", responses );
         SpotifyLookupService service = CreateSpotifyService( factory.Object, Mock.Of<IGenreCacheService>( ) );
 
-        Assert.IsNull( await service.GetInfoAsync( "Track", "Artist" ) );
-        // Each API client dequeues exactly one response, including the full track at the end.
+        MusicLookupResult? result = await service.GetInfoAsync( "Track", "Artist" );
+
+        Assert.IsNotNull( result );
+        Assert.IsFalse( result.IsAlbum );
+        Assert.AreEqual( "Track", result.Title );
+        Assert.AreEqual( "Artist", result.Artist );
+        Assert.AreEqual( "https://open.spotify.com/track/track", result.URL );
+        Assert.AreEqual( string.Empty, result.ExternalId );
         factory.Verify( item => item.CreateClient( "spotify-api" ), Times.Exactly( responses.Length ) );
+    }
+
+    /// <summary>Neither a full track stub nor a simplified listing with only a catalog id and URL identifies a track.</summary>
+    [TestMethod]
+    public void SpotifyTitleSearch_FullAndSimplifiedTracksWithoutIdentity_ReturnsNull( ) {
+        Mock<IGenreCacheService> genreCache = new( );
+        SpotifyLookupService service = CreateSpotifyService( CreateFactory( "spotify-api" ).Object, genreCache.Object );
+        SpotifyTrackSimplified listing = new( ) {
+            Id = "empty",
+            Name = " ",
+            ExternalUrls = new( ) { Spotify = "https://open.spotify.com/track/empty" }
+        };
+        SpotifyTrack fullTrack = new( ) {
+            Id = "empty",
+            Artists = [new( ) { Id = "artist", Name = " " }],
+            ExternalIds = new( ) { Isrc = "---" }
+        };
+
+        // Title matching skips blank names before fetching details, so exercise the mapping guard directly.
+        Assert.IsNull( service.MapAlbumTrack( listing, fullTrack ) );
+        genreCache.VerifyNoOtherCalls( );
     }
 
     private static void VerifyEmptyTrackNotCached( Mock<IGenreCacheService> genreCache )

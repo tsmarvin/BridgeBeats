@@ -284,9 +284,8 @@ public sealed partial class StaleCacheRefreshBackgroundService(
             return false;
         }
 
-        // Determine saga identity from the record's external id so this saga dedups with an
-        // interactive lookup for the same entity and the coordinator's secondary fan-out is
-        // suppressed (the IsrcLookup/UpcLookup origin type is the suppression key).
+        // Use the record's canonical external id to share a saga with interactive lookups
+        // for that id. The IsrcLookup/UpcLookup origin type suppresses secondary fan-out.
         string sagaLookupKey;
         LookupRequestType sagaLookupType;
         string sagaLookupValue;
@@ -297,17 +296,10 @@ public sealed partial class StaleCacheRefreshBackgroundService(
             ? resolvedIsAlbum
             : result.Results.Values.Select( value => value.IsAlbum ).FirstOrDefault( value => value.HasValue );
 
-        if (anchorResolved
-            && !string.IsNullOrEmpty( recordExternalId )) {
-            if (resolvedIsAlbum) {
-                sagaLookupValue = recordExternalId;
-                sagaLookupKey = $"{LookupRequestType.UpcLookup}:{sagaLookupValue}";
-                sagaLookupType = LookupRequestType.UpcLookup;
-            } else {
-                sagaLookupValue = recordExternalId.ToUpperInvariant( );
-                sagaLookupKey = $"{LookupRequestType.IsrcLookup}:{sagaLookupValue}";
-                sagaLookupType = LookupRequestType.IsrcLookup;
-            }
+        if (anchorResolved) {
+            sagaLookupValue = recordExternalId;
+            sagaLookupType = resolvedIsAlbum ? LookupRequestType.UpcLookup : LookupRequestType.IsrcLookup;
+            sagaLookupKey = $"{sagaLookupType}:{sagaLookupValue}";
         } else {
             // No external id: key the saga on the first native leg in deterministic provider order
             // so the id is stable across passes for the same record.
@@ -470,15 +462,13 @@ public sealed partial class StaleCacheRefreshBackgroundService(
     ) {
         List<RefreshLeg> legs = [];
 
-        _ = TryResolveAnchor( record, out string recordExternalId, out bool recordIsAlbum,
+        bool anchorResolved = TryResolveAnchor( record, out string recordExternalId, out bool recordIsAlbum,
             out string? anchorTitle, out string? anchorArtist );
 
-        LookupRequestType? externalLookupType = string.IsNullOrEmpty( recordExternalId )
+        LookupRequestType? externalLookupType = !anchorResolved
             ? null
             : recordIsAlbum ? LookupRequestType.UpcLookup : LookupRequestType.IsrcLookup;
-        string? externalLookupValue = string.IsNullOrEmpty( recordExternalId )
-            ? null
-            : recordIsAlbum ? recordExternalId : recordExternalId.ToUpperInvariant( );
+        string? externalLookupValue = anchorResolved ? recordExternalId : null;
 
         // Step 2: native-id leg per present provider that is still enabled.
         // Providers absent from enabledProviders are skipped entirely: no native leg is emitted
@@ -514,20 +504,11 @@ public sealed partial class StaleCacheRefreshBackgroundService(
                 continue;
             }
 
-            if (!string.IsNullOrEmpty( recordExternalId )) {
-                LookupRequestType fallbackType;
-                string fallbackValue;
-                if (recordIsAlbum) {
-                    fallbackType = LookupRequestType.UpcLookup;
-                    fallbackValue = recordExternalId;
-                } else {
-                    fallbackType = LookupRequestType.IsrcLookup;
-                    fallbackValue = recordExternalId.ToUpperInvariant( );
-                }
+            if (externalLookupType is { } fallbackType) {
                 legs.Add( new RefreshLeg(
                     provider,
                     fallbackType,
-                    fallbackValue,
+                    recordExternalId,
                     recordIsAlbum,
                     anchorTitle,
                     anchorArtist,
@@ -548,7 +529,7 @@ public sealed partial class StaleCacheRefreshBackgroundService(
     /// provider order as <see cref="RecordKeyGenerator.GenerateRkey(MediaLinkResult)"/>.
     /// </summary>
     /// <param name="record">The stale record whose providers supply the refresh anchor.</param>
-    /// <param name="recordExternalId">The trimmed ISRC or UPC, or an empty string if none is usable.</param>
+    /// <param name="recordExternalId">The sanitized uppercase ISRC or UPC used in the record key, or an empty string if none is usable.</param>
     /// <param name="recordIsAlbum">Whether the selected provider identifies an album.</param>
     /// <param name="anchorTitle">The selected provider's title, or <see langword="null"/> without an anchor.</param>
     /// <param name="anchorArtist">The selected provider's artist, or <see langword="null"/> without an anchor.</param>
@@ -561,8 +542,8 @@ public sealed partial class StaleCacheRefreshBackgroundService(
         out string? anchorArtist
     ) {
         foreach (MusicLookupResult r in record.Results.Values) {
-            if (RecordKeyGenerator.TrySanitizeExternalId( r.ExternalId, out _ )) {
-                recordExternalId = r.ExternalId.Trim( );
+            if (RecordKeyGenerator.TrySanitizeExternalId( r.ExternalId, out string sanitizedId )) {
+                recordExternalId = sanitizedId;
                 recordIsAlbum = r.IsAlbum ?? false;
                 anchorTitle = r.Title;
                 anchorArtist = r.Artist;

@@ -454,6 +454,370 @@ public class RedisMediaLinkCacheTests {
     }
 
     /// <summary>
+    /// Verifies against a real Redis instance that when a historical PDS record exists only under a
+    /// legacy lowercase rkey (<c>track:usrc77889900</c>), an ISRC lookup misses canonical uppercase
+    /// on the PDS, falls back to the lowercase PDS record, and re-indexes it under canonical
+    /// <c>lookup:isrc:USRC77889900</c> and dual card IDs while preserving the historical URI rkey.
+    /// </summary>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task TryGetCachedResultByISRCAsync_LegacyLowercasePdsRecord_ReIndexesCanonicalUppercaseAndPreservesHistoricalRkey( ) {
+        const string LegacyRkey = "track:usrc77889900";
+        string legacyRecordUri = $"at://{UserDID}/link.bridgebeats.lookup/{LegacyRkey}";
+        string canonicalRecordUri = $"at://{UserDID}/link.bridgebeats.lookup/track:USRC77889900";
+
+        MediaLinkResult legacyResult = CreateTestResult( "usrc77889900", false );
+        _ = _mockAtProto.Setup( s => s.GetMediaLinkResultAsync( canonicalRecordUri ) )
+            .ReturnsAsync( (MediaLinkResult?)null );
+        _ = _mockAtProto.Setup( s => s.GetMediaLinkResultAsync( legacyRecordUri ) )
+            .ReturnsAsync( legacyResult );
+
+        // Act 1 - Redis miss falls back to PDS (canonical miss -> lowercase hit)
+        (MediaLinkResult cachedResult, string cachedUri, bool isStale)? hit =
+            await _cache.TryGetCachedResultByISRCAsync( "usrc77889900" );
+
+        // Assert 1 - Historical record URI preserved; canonical uppercase Redis key populated
+        Assert.IsNotNull( hit );
+        Assert.AreEqual( legacyRecordUri, hit.Value.cachedUri );
+
+        IDatabase db = s_redis!.GetDatabase( );
+        RedisValue isrcPointer = await db.StringGetAsync( "lookup:isrc:USRC77889900" );
+        Assert.AreEqual( legacyRecordUri, isrcPointer.ToString( ) );
+
+        RedisValue historicalMeta = await db.StringGetAsync( $"meta:{LegacyRkey}" );
+        Assert.IsFalse( historicalMeta.IsNullOrEmpty, "Historical URI rkey metadata must be preserved" );
+        RedisValue canonicalMeta = await db.StringGetAsync( "meta:track:USRC77889900" );
+        Assert.IsTrue( canonicalMeta.IsNullOrEmpty, "Must not create a separate meta entry under the recomputed rkey" );
+
+        // Both historical URI-derived card ID and canonical generated card ID resolve from Redis
+        string legacyCardId = RecordKeyGenerator.GenerateCardId( LegacyRkey );
+        string canonicalCardId = RecordKeyGenerator.GenerateCardId( "track:USRC77889900" );
+        (MediaLinkResult result, string recordUri, bool isStale)? legacyCardHit =
+            await _cache.TryGetCachedResultByCardIdAsync( legacyCardId );
+        (MediaLinkResult result, string recordUri, bool isStale)? canonicalCardHit =
+            await _cache.TryGetCachedResultByCardIdAsync( canonicalCardId );
+        Assert.IsNotNull( legacyCardHit );
+        Assert.AreEqual( legacyRecordUri, legacyCardHit.Value.recordUri );
+        Assert.IsNotNull( canonicalCardHit );
+        Assert.AreEqual( legacyRecordUri, canonicalCardHit.Value.recordUri );
+
+        // Act 2 - Subsequent lookup hits Redis directly without probing canonicalRecordUri on PDS again
+        _mockAtProto.Invocations.Clear( );
+        (MediaLinkResult cachedResult, string cachedUri, bool isStale)? directRedisHit =
+            await _cache.TryGetCachedResultByISRCAsync( "USRC77889900" );
+        Assert.IsNotNull( directRedisHit );
+        Assert.AreEqual( legacyRecordUri, directRedisHit.Value.cachedUri );
+        _mockAtProto.Verify( s => s.GetMediaLinkResultAsync( canonicalRecordUri ), Times.Never );
+        _mockAtProto.Verify( s => s.GetMediaLinkResultAsync( legacyRecordUri ), Times.Once );
+    }
+
+    /// <summary>
+    /// Verifies against a real Redis instance that bootstrapping a historical <c>track:---</c>
+    /// record writes dual <c>lookup:card:</c> pointers so both legacy URI-derived card links and
+    /// canonical <c>metadata:</c> card links resolve to the historical PDS record.
+    /// </summary>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task AddInputLinksAsync_HistoricalPlaceholderRkey_IndexesBothUriAndGeneratedMetadataCardIds( ) {
+        const string HistoricalRkey = "track:---";
+        string historicalUri = $"at://{UserDID}/link.bridgebeats.lookup/{HistoricalRkey}";
+        IDatabase db = s_redis!.GetDatabase( );
+        _ = await db.KeyDeleteAsync( $"meta:{HistoricalRkey}" );
+        _ = await db.KeyDeleteAsync( $"keys:{HistoricalRkey}" );
+
+        MediaLinkResult historicalResult = new( ) {
+            LookedUpAt = DateTime.UtcNow
+        };
+        historicalResult.Results[SupportedProviders.Spotify] = new MusicLookupResult {
+            Artist = "Historical Placeholder Artist",
+            Title = "Historical Placeholder Track",
+            ExternalId = "---",
+            URL = "https://open.spotify.com/track/histplaceholder1",
+            IsAlbum = false
+        };
+
+        _ = _mockAtProto.Setup( s => s.GetMediaLinkResultAsync( historicalUri ) )
+            .ReturnsAsync( historicalResult );
+
+        await _cache.AddInputLinksAsync( historicalUri, historicalResult );
+
+        string uriCardId = RecordKeyGenerator.GenerateCardId( HistoricalRkey );
+        string generatedRkey = RecordKeyGenerator.GenerateRkey( historicalResult );
+        string generatedCardId = RecordKeyGenerator.GenerateCardId( generatedRkey );
+        Assert.AreNotEqual( uriCardId, generatedCardId );
+
+        (MediaLinkResult result, string recordUri, bool isStale)? uriCardHit =
+            await _cache.TryGetCachedResultByCardIdAsync( uriCardId );
+        (MediaLinkResult result, string recordUri, bool isStale)? generatedCardHit =
+            await _cache.TryGetCachedResultByCardIdAsync( generatedCardId );
+
+        Assert.IsNotNull( uriCardHit );
+        Assert.AreEqual( historicalUri, uriCardHit.Value.recordUri );
+        Assert.IsNotNull( generatedCardHit );
+        Assert.AreEqual( historicalUri, generatedCardHit.Value.recordUri );
+
+        RedisValue[] trackedMembers = await db.SetMembersAsync( $"keys:{HistoricalRkey}" );
+        HashSet<string> trackedSet = [.. trackedMembers.Select( static m => m.ToString( ) )];
+        Assert.Contains( $"lookup:card:{uriCardId}", trackedSet );
+        Assert.Contains( $"lookup:card:{generatedCardId}", trackedSet );
+    }
+
+    /// <summary>
+    /// Verifies against a real Redis instance that repairing an older record A during bootstrap
+    /// (<c>forceRebuild: false</c>) does not hijack a shared <c>lookup:url:</c> or
+    /// <c>lookup:provider:</c> pointer owned by a newer record B and does not claim ownership of B's
+    /// pointer in <c>keys:{rkeyA}</c>.
+    /// </summary>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task AddInputLinksAsync_BootstrapRepair_DoesNotOverwriteSharedUrlPointerOwnedByNewerRecord( ) {
+        const string RkeyA = "track:SHAREDRECORDA1";
+        const string RkeyB = "track:SHAREDRECORDB2";
+        string recordUriA = $"at://{UserDID}/link.bridgebeats.lookup/{RkeyA}";
+        string recordUriB = $"at://{UserDID}/link.bridgebeats.lookup/{RkeyB}";
+        const string SharedSpotifyUrl = "https://open.spotify.com/track/sharedboot777";
+
+        MediaLinkResult resultA = new( ) { LookedUpAt = DateTime.UtcNow.AddDays( -2 ) };
+        resultA.InputLinks.Add( SharedSpotifyUrl );
+        resultA.Results[SupportedProviders.Spotify] = new MusicLookupResult {
+            Artist = "Shared Artist A",
+            Title = "Shared Track A",
+            ExternalId = "SHAREDRECORDA1",
+            URL = SharedSpotifyUrl,
+            IsAlbum = false
+        };
+
+        MediaLinkResult resultB = new( ) { LookedUpAt = DateTime.UtcNow };
+        resultB.InputLinks.Add( SharedSpotifyUrl );
+        resultB.Results[SupportedProviders.Spotify] = new MusicLookupResult {
+            Artist = "Shared Artist B",
+            Title = "Shared Track B",
+            ExternalId = "SHAREDRECORDB2",
+            URL = SharedSpotifyUrl,
+            IsAlbum = false
+        };
+
+        // Index older Record A, then newer Record B (which intentionally takes ownership of the shared URL)
+        await _cache.IndexResultAsync( resultA, recordUriA, TestContext.CancellationToken );
+        await _cache.IndexResultAsync( resultB, recordUriB, TestContext.CancellationToken );
+
+        IDatabase db = s_redis!.GetDatabase( );
+        string sharedUrlKey = $"lookup:url:{HashUtility.HashUrl( SharedSpotifyUrl )}";
+        const string SharedProviderKey = "lookup:provider:Spotify:sharedboot777";
+        Assert.AreEqual( recordUriB, (await db.StringGetAsync( sharedUrlKey )).ToString( ) );
+        Assert.AreEqual( recordUriB, (await db.StringGetAsync( SharedProviderKey )).ToString( ) );
+
+        // Evict Record A's card pointer and drop Record A's meta TTL below the 40% refresh threshold
+        string cardKeyA = $"lookup:card:{RecordKeyGenerator.GenerateCardId( RkeyA )}";
+        _ = await db.KeyDeleteAsync( cardKeyA );
+        _ = await db.KeyExpireAsync( $"meta:{RkeyA}", TimeSpan.FromDays( 1 ) );
+
+        // Act - Bootstrap repair runs on older Record A
+        await _cache.AddInputLinksAsync( recordUriA, resultA );
+
+        // Assert - Record A's missing card key is repaired, while Record B retains the shared pointers
+        Assert.AreEqual( recordUriA, (await db.StringGetAsync( cardKeyA )).ToString( ) );
+        Assert.AreEqual( recordUriB, (await db.StringGetAsync( sharedUrlKey )).ToString( ) );
+        Assert.AreEqual( recordUriB, (await db.StringGetAsync( SharedProviderKey )).ToString( ) );
+
+        RedisValue[] keysForA = await db.SetMembersAsync( $"keys:{RkeyA}" );
+        HashSet<string> trackedByA = [.. keysForA.Select( static v => v.ToString( ) )];
+        Assert.Contains( cardKeyA, trackedByA );
+        Assert.DoesNotContain( sharedUrlKey, trackedByA, "keys:{rkeyA} must not claim Record B's shared URL key" );
+        Assert.DoesNotContain( SharedProviderKey, trackedByA, "keys:{rkeyA} must not claim Record B's shared provider key" );
+    }
+
+    /// <summary>
+    /// Verifies against a real Redis instance that a legacy <c>IndexVersion == 0</c> entry (pre-PR
+    /// JSON without <c>indexVersion</c> and with unsanitized <c>lookup:isrc:US!RC55443322</c>)
+    /// migrates on bootstrap even above the refresh threshold, creating
+    /// <c>lookup:isrc:USRC55443322</c>, deleting its obsolete unsanitized key, leaving another
+    /// record's pointer untouched, and committing <c>indexVersion: 2</c>.
+    /// </summary>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task AddInputLinksAsync_LegacyIndexVersionZero_MigratesAboveThresholdAndCleansUpObsoleteKeys( ) {
+        const string Rkey = "track:USRC55443322";
+        string recordUri = $"at://{UserDID}/link.bridgebeats.lookup/{Rkey}";
+        string otherRecordUri = $"at://{UserDID}/link.bridgebeats.lookup/track:OTHERRECORD999";
+        string metaKey = $"meta:{Rkey}";
+        string keysSetKey = $"keys:{Rkey}";
+        const string ObsoleteUnsanitizedKey = "lookup:isrc:US!RC55443322";
+        const string ObsoleteOtherRecordKey = "lookup:url:legacykeyownedbyother";
+        TimeSpan sixDays = TimeSpan.FromDays( 6 );
+
+        IDatabase db = s_redis!.GetDatabase( );
+
+        // Seed pre-PR v0 cache layout with 6d TTL (well above the 40%–60% refresh threshold)
+        string legacyMetaJson = $$"""{"rkey":"{{Rkey}}","cardId":"{{RecordKeyGenerator.GenerateCardId( Rkey )}}","recordUri":"{{recordUri}}"}""";
+        _ = await db.StringSetAsync( metaKey, legacyMetaJson, sixDays );
+        _ = await db.StringSetAsync( ObsoleteUnsanitizedKey, recordUri, sixDays );
+        _ = await db.StringSetAsync( ObsoleteOtherRecordKey, otherRecordUri, sixDays );
+        _ = await db.KeyDeleteAsync( keysSetKey );
+        _ = await db.SetAddAsync( keysSetKey, [metaKey, ObsoleteUnsanitizedKey, ObsoleteOtherRecordKey] );
+        _ = await db.KeyExpireAsync( keysSetKey, sixDays );
+
+        MediaLinkResult result = new( ) { LookedUpAt = DateTime.UtcNow };
+        result.Results[SupportedProviders.Spotify] = new MusicLookupResult {
+            Artist = "Migration Artist",
+            Title = "Migration Track",
+            ExternalId = "US!RC55443322",
+            URL = "https://open.spotify.com/track/mig55443322",
+            IsAlbum = false
+        };
+
+        // Act - Non-forced bootstrap pass migrates the v0 entry despite 6d remaining TTL
+        await _cache.AddInputLinksAsync( recordUri, result );
+
+        // Assert - Canonical key written, owned obsolete key deleted, other record's key untouched
+        Assert.AreEqual( recordUri, (await db.StringGetAsync( "lookup:isrc:USRC55443322" )).ToString( ) );
+        Assert.IsTrue( (await db.StringGetAsync( ObsoleteUnsanitizedKey )).IsNullOrEmpty,
+            "Obsolete unsanitized key owned by the migrating record must be deleted" );
+        Assert.AreEqual( otherRecordUri, (await db.StringGetAsync( ObsoleteOtherRecordKey )).ToString( ),
+            "Pointer owned by a different record must never be deleted during migration" );
+
+        string migratedMetaJson = (await db.StringGetAsync( metaKey )).ToString( );
+        Assert.Contains( "\"indexVersion\":2", migratedMetaJson, StringComparison.Ordinal,
+            "Migrated meta:{rkey} must commit indexVersion: 2" );
+
+        RedisValue[] migratedKeys = await db.SetMembersAsync( keysSetKey );
+        HashSet<string> trackedSet = [.. migratedKeys.Select( static v => v.ToString( ) )];
+        Assert.Contains( "lookup:isrc:USRC55443322", trackedSet );
+        Assert.DoesNotContain( ObsoleteUnsanitizedKey, trackedSet );
+        Assert.DoesNotContain( ObsoleteOtherRecordKey, trackedSet );
+    }
+
+    /// <summary>
+    /// Verifies against a real Redis instance that on an <c>album:</c> record, a provider entry
+    /// with <c>IsAlbum = null</c> inherits album kind and indexes under <c>lookup:upc:</c>, while an
+    /// explicit <c>IsAlbum = false</c> entry still indexes under <c>lookup:isrc:</c>.
+    /// </summary>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task AddInputLinksAsync_NullIsAlbumOnAlbumRecord_IndexesUnderUpcWhileExplicitFalseIndexesUnderIsrc( ) {
+        const string AlbumRkey = "album:00602537518357";
+        string albumUri = $"at://{UserDID}/link.bridgebeats.lookup/{AlbumRkey}";
+        IDatabase db = s_redis!.GetDatabase( );
+        _ = await db.KeyDeleteAsync( $"meta:{AlbumRkey}" );
+        _ = await db.KeyDeleteAsync( $"keys:{AlbumRkey}" );
+
+        MediaLinkResult albumResult = new( ) { LookedUpAt = DateTime.UtcNow };
+        albumResult.Results[SupportedProviders.Tidal] = new MusicLookupResult {
+            Artist = "Album Inheritance Artist",
+            Title = "Album Inheritance Title",
+            ExternalId = "00602537518357",
+            URL = "https://tidal.com/browse/album/775533",
+            IsAlbum = null
+        };
+        albumResult.Results[SupportedProviders.AppleMusic] = new MusicLookupResult {
+            Artist = "Album Inheritance Artist",
+            Title = "Track Override Entry",
+            ExternalId = "USRC11223344",
+            URL = "https://music.apple.com/us/album/override/998877?i=998878",
+            IsAlbum = false
+        };
+
+        await _cache.AddInputLinksAsync( albumUri, albumResult );
+
+        Assert.AreEqual( albumUri, (await db.StringGetAsync( "lookup:upc:00602537518357" )).ToString( ) );
+        Assert.IsTrue( (await db.StringGetAsync( "lookup:isrc:00602537518357" )).IsNullOrEmpty );
+
+        Assert.AreEqual( albumUri, (await db.StringGetAsync( "lookup:isrc:USRC11223344" )).ToString( ) );
+        Assert.IsTrue( (await db.StringGetAsync( "lookup:upc:USRC11223344" )).IsNullOrEmpty );
+    }
+
+    /// <summary>
+    /// Verifies against a real Redis instance that a forced PDS-fallback hit cleans up obsolete
+    /// owned keys from a legacy <c>keys:{rkey}</c> set without deleting another record's pointers,
+    /// and repairs <c>lookup:isrc:{canonicalId}</c> even when the stored PDS record body omits the
+    /// queried external ID.
+    /// </summary>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task TryGetCachedResultByISRCAsync_PdsFallbackOnLegacyAndBodyOmittedId_CleansObsoleteKeysAndRepairsQueriedKey( ) {
+        const string Rkey = "track:USRC66778899";
+        string recordUri = $"at://{UserDID}/link.bridgebeats.lookup/{Rkey}";
+        string otherRecordUri = $"at://{UserDID}/link.bridgebeats.lookup/track:OTHER66778899";
+        string metaKey = $"meta:{Rkey}";
+        string keysSetKey = $"keys:{Rkey}";
+        const string ObsoleteUnsanitizedKey = "lookup:isrc:US!RC66778899";
+        const string OtherRecordKey = "lookup:url:pdsfallbackotherowned";
+        TimeSpan sixDays = TimeSpan.FromDays( 6 );
+
+        IDatabase db = s_redis!.GetDatabase( );
+        string legacyMetaJson = $$"""{"rkey":"{{Rkey}}","cardId":"{{RecordKeyGenerator.GenerateCardId( Rkey )}}","recordUri":"{{recordUri}}"}""";
+        _ = await db.StringSetAsync( metaKey, legacyMetaJson, sixDays );
+        _ = await db.StringSetAsync( ObsoleteUnsanitizedKey, recordUri, sixDays );
+        _ = await db.StringSetAsync( OtherRecordKey, otherRecordUri, sixDays );
+        _ = await db.KeyDeleteAsync( keysSetKey );
+        _ = await db.SetAddAsync( keysSetKey, [metaKey, ObsoleteUnsanitizedKey, OtherRecordKey] );
+        _ = await db.KeyExpireAsync( keysSetKey, sixDays );
+
+        // PDS record body omits ExternalId altogether
+        MediaLinkResult bodyWithoutExternalId = new( ) { LookedUpAt = DateTime.UtcNow };
+        bodyWithoutExternalId.Results[SupportedProviders.Spotify] = new MusicLookupResult {
+            Artist = "Omitted Body Id Artist",
+            Title = "Omitted Body Id Track",
+            ExternalId = string.Empty,
+            URL = "https://open.spotify.com/track/omittedbodyid99",
+            IsAlbum = false
+        };
+        _ = _mockAtProto.Setup( s => s.GetMediaLinkResultAsync( recordUri ) )
+            .ReturnsAsync( bodyWithoutExternalId );
+
+        (MediaLinkResult cachedResult, string cachedUri, bool isStale)? hit =
+            await _cache.TryGetCachedResultByISRCAsync( "US!RC66778899" );
+
+        Assert.IsNotNull( hit );
+        Assert.AreEqual( recordUri, hit.Value.cachedUri );
+
+        // Canonical queried key is repaired and tracked even though body omitted ExternalId
+        Assert.AreEqual( recordUri, (await db.StringGetAsync( "lookup:isrc:USRC66778899" )).ToString( ) );
+        Assert.IsTrue( (await db.StringGetAsync( ObsoleteUnsanitizedKey )).IsNullOrEmpty );
+        Assert.AreEqual( otherRecordUri, (await db.StringGetAsync( OtherRecordKey )).ToString( ) );
+
+        RedisValue[] tracked = await db.SetMembersAsync( keysSetKey );
+        HashSet<string> trackedSet = [.. tracked.Select( static v => v.ToString( ) )];
+        Assert.Contains( "lookup:isrc:USRC66778899", trackedSet );
+        Assert.DoesNotContain( ObsoleteUnsanitizedKey, trackedSet );
+        Assert.DoesNotContain( OtherRecordKey, trackedSet );
+    }
+
+    /// <summary>
+    /// Verifies against a real Redis instance that a historical <c>track:---</c> record with blank
+    /// title/artist metadata and an unsanitizable external ID indexes cleanly under its URI-derived
+    /// card ID without throwing.
+    /// </summary>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task AddInputLinksAsync_HistoricalBlankMetadataRecord_IndexesUriCardIdWithoutThrowing( ) {
+        const string HistoricalRkey = "track:---";
+        string historicalUri = $"at://{UserDID}/link.bridgebeats.lookup/{HistoricalRkey}";
+        IDatabase db = s_redis!.GetDatabase( );
+        _ = await db.KeyDeleteAsync( $"meta:{HistoricalRkey}" );
+        _ = await db.KeyDeleteAsync( $"keys:{HistoricalRkey}" );
+
+        MediaLinkResult blankMetadataResult = new( ) { LookedUpAt = DateTime.UtcNow };
+        blankMetadataResult.Results[SupportedProviders.Spotify] = new MusicLookupResult {
+            Artist = "",
+            Title = "  ",
+            ExternalId = "---",
+            URL = "https://open.spotify.com/track/histblank999",
+            IsAlbum = false
+        };
+        _ = _mockAtProto.Setup( s => s.GetMediaLinkResultAsync( historicalUri ) )
+            .ReturnsAsync( blankMetadataResult );
+
+        await _cache.AddInputLinksAsync( historicalUri, blankMetadataResult );
+
+        string uriCardId = RecordKeyGenerator.GenerateCardId( HistoricalRkey );
+        (MediaLinkResult result, string recordUri, bool isStale)? cardHit =
+            await _cache.TryGetCachedResultByCardIdAsync( uriCardId );
+        Assert.IsNotNull( cardHit );
+        Assert.AreEqual( historicalUri, cardHit.Value.recordUri );
+    }
+
+    /// <summary>
     /// Builds a test result for the given external id and album flag, timestamped now.
     /// </summary>
     /// <param name="externalId">The provider external id (used as ISRC/UPC).</param>

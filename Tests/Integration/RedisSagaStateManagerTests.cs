@@ -22,6 +22,157 @@ namespace BridgeBeats.Tests.Integration;
 [DoNotParallelize] // Shares Redis saga:* keys with SagaPollingIntegrationTests
 public class RedisSagaStateManagerTests {
 
+    /// <summary>Concurrent first creation returns one authoritative token and core state.</summary>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task ConcurrentFirstCreate_ReturnsOneAuthoritativeTokenAndCoreState( ) {
+        string sagaId = ISagaStateManager.GenerateSagaId( "isrc:CONCURRENT-FIRST-CREATE" );
+        LookupSagaState[] reads = await Task.WhenAll( Enumerable.Range( 0, 16 ).Select( index =>
+            _sagaManager.GetOrCreateAsync(
+                sagaId,
+                $"isrc:CONCURRENT-FIRST-CREATE-{index}",
+                LookupRequestType.IsrcLookup,
+                $"CONCURRENT-FIRST-CREATE-{index}",
+                index % 2 == 0 ? QueuePriority.Interactive : QueuePriority.Background,
+                TestContext.CancellationToken ) ) );
+
+        string token = reads[0].InstanceToken!;
+        Assert.IsFalse( string.IsNullOrWhiteSpace( token ) );
+        Assert.IsTrue( reads.All( read => read.InstanceToken == token ) );
+        Assert.IsTrue( reads.All( read => read.LookupKey == reads[0].LookupKey ) );
+        Assert.IsTrue( reads.All( read => read.LookupValue == reads[0].LookupValue ) );
+        LookupSagaState persisted = (await _sagaManager.GetAsync( sagaId, TestContext.CancellationToken ))!;
+        Assert.AreEqual( token, persisted.InstanceToken );
+        Assert.AreEqual( reads[0].LookupKey, persisted.LookupKey );
+        Assert.AreEqual( reads[0].LookupValue, persisted.LookupValue );
+    }
+
+    /// <summary>Verifies stale instance tokens cannot mutate a recreated saga.</summary>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task StaleInstanceToken_CannotClaimRecreatedSaga( ) {
+        string sagaId = ISagaStateManager.GenerateSagaId("isrc:STALE-TOKEN");
+        LookupSagaState first = await _sagaManager.GetOrCreateAsync(sagaId, "isrc:STALE-TOKEN", LookupRequestType.IsrcLookup, "STALE-TOKEN", cancellationToken: TestContext.CancellationToken);
+        Assert.IsNotNull( first.InstanceToken );
+        Assert.IsTrue( await _sagaManager.DeleteAsync( sagaId, TestContext.CancellationToken ) );
+        LookupSagaState second = await _sagaManager.GetOrCreateAsync(sagaId, "isrc:STALE-TOKEN", LookupRequestType.IsrcLookup, "STALE-TOKEN", cancellationToken: TestContext.CancellationToken);
+        Assert.AreNotEqual( first.InstanceToken, second.InstanceToken );
+        Assert.AreEqual( SagaWriteGuardOutcome.Rejected,
+            await _sagaManager.TryClaimFinalizeAsync( sagaId, first.InstanceToken!, TestContext.CancellationToken ) );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired,
+            await _sagaManager.TryClaimFinalizeAsync( sagaId, second.InstanceToken!, TestContext.CancellationToken ) );
+    }
+
+    /// <summary>Initial-provider writes cannot recreate or mutate a saga after its instance is replaced.</summary>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task StaleInstanceToken_CannotSetInitialProviderOnRecreatedSaga( ) {
+        string sagaId = ISagaStateManager.GenerateSagaId( "isrc:STALE-INITIAL-PROVIDER" );
+        LookupSagaState first = await _sagaManager.GetOrCreateAsync(
+            sagaId, "isrc:STALE-INITIAL-PROVIDER", LookupRequestType.IsrcLookup,
+            "STALE-INITIAL-PROVIDER", cancellationToken: TestContext.CancellationToken );
+        Assert.IsNotNull( first.InstanceToken );
+        Assert.IsTrue( await _sagaManager.DeleteAsync( sagaId, TestContext.CancellationToken ) );
+        LookupSagaState second = await _sagaManager.GetOrCreateAsync(
+            sagaId, "isrc:STALE-INITIAL-PROVIDER", LookupRequestType.IsrcLookup,
+            "STALE-INITIAL-PROVIDER", cancellationToken: TestContext.CancellationToken );
+
+        Assert.IsFalse( await _sagaManager.TrySetInitialProviderAsync(
+            sagaId, SupportedProviders.Spotify, first.InstanceToken!, TestContext.CancellationToken ) );
+        Assert.IsTrue( await _sagaManager.TrySetInitialProviderAsync(
+            sagaId, SupportedProviders.AppleMusic, second.InstanceToken!, TestContext.CancellationToken ) );
+        LookupSagaState current = (await _sagaManager.GetAsync( sagaId, TestContext.CancellationToken ))!;
+        Assert.AreEqual( SupportedProviders.AppleMusic, current.InitialProvider );
+    }
+
+    /// <summary>An explicitly stale finalize lease is replaced with a fresh instance and clean provider state.</summary>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task ExplicitlyStaleFinalizeClaim_IsReplacedWithoutProviderContamination( ) {
+        string sagaId = ISagaStateManager.GenerateSagaId( "isrc:STALE-FINALIZE" );
+        IDatabase db = s_redis!.GetDatabase( );
+        await db.HashSetAsync( $"saga:{sagaId}", [
+            new HashEntry( "lookupKey", "isrc:STALE-FINALIZE" ),
+            new HashEntry( "lookupType", "IsrcLookup" ),
+            new HashEntry( "lookupValue", "STALE-FINALIZE" ),
+            new HashEntry( "finalizeClaimed", "True" ),
+            new HashEntry( "finalizeClaimedAt", DateTimeOffset.UtcNow.AddHours( -1 ).ToUnixTimeMilliseconds( ) ),
+            new HashEntry( "instanceToken", "stale-instance" ) ] );
+        await db.HashSetAsync( $"saga:{sagaId}:provider:Spotify", [
+            new HashEntry( "isComplete", "True" ), new HashEntry( "isSuccess", "True" ),
+            new HashEntry( "resultJson", "stale-result" ), new HashEntry( "completedAt", "" ),
+            new HashEntry( "errorMessage", "" ) ] );
+
+        LookupSagaState replacement = await _sagaManager.GetOrCreateAsync(
+            sagaId, "isrc:STALE-FINALIZE", LookupRequestType.IsrcLookup, "STALE-FINALIZE",
+            cancellationToken: TestContext.CancellationToken );
+
+        Assert.AreNotEqual( "stale-instance", replacement.InstanceToken );
+        Assert.IsEmpty( replacement.ProviderStates );
+        Assert.IsNull( replacement.FinalResultUri );
+    }
+
+    /// <summary>A fresh finalize claim is not mistaken for a leftover during get-or-create.</summary>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task FreshFinalizeClaim_IsNotReplaced( ) {
+        string sagaId = ISagaStateManager.GenerateSagaId( "isrc:FRESH-FINALIZE" );
+        IDatabase db = s_redis!.GetDatabase( );
+        await db.HashSetAsync( $"saga:{sagaId}", [
+            new HashEntry( "lookupKey", "isrc:FRESH-FINALIZE" ),
+            new HashEntry( "lookupType", "IsrcLookup" ),
+            new HashEntry( "lookupValue", "FRESH-FINALIZE" ),
+            new HashEntry( "finalizeClaimed", "True" ),
+            new HashEntry( "finalizeClaimedAt", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds( ) ),
+            new HashEntry( "instanceToken", "fresh-instance" ) ] );
+
+        LookupSagaState current = await _sagaManager.GetOrCreateAsync(
+            sagaId, "isrc:FRESH-FINALIZE", LookupRequestType.IsrcLookup, "FRESH-FINALIZE",
+            cancellationToken: TestContext.CancellationToken );
+
+        Assert.AreEqual( "fresh-instance", current.InstanceToken );
+        Assert.AreEqual( "True", (await db.HashGetAsync( $"saga:{sagaId}", "finalizeClaimed" )).ToString( ) );
+    }
+
+    /// <summary>A malformed persisted timestamp follows the typed unreadable-saga path.</summary>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task GetAsync_MalformedCreatedAt_ThrowsUnreadableSagaState( ) {
+        string sagaId = ISagaStateManager.GenerateSagaId( "isrc:MALFORMED-TIMESTAMP" );
+        await s_redis!.GetDatabase( ).HashSetAsync( $"saga:{sagaId}", [
+            new HashEntry( "lookupKey", "isrc:MALFORMED-TIMESTAMP" ),
+            new HashEntry( "lookupType", "IsrcLookup" ),
+            new HashEntry( "lookupValue", "MALFORMED-TIMESTAMP" ),
+            new HashEntry( "createdAt", "not-a-timestamp" ),
+            new HashEntry( "instanceToken", "malformed-instance" ) ] );
+
+        _ = await Assert.ThrowsAsync<BridgeBeats.Contracts.Exceptions.UnreadableSagaStateException>(
+            ( ) => _sagaManager.GetAsync( sagaId, TestContext.CancellationToken ) );
+    }
+
+    /// <summary>A finalized saga's durable result URI is never replaced by a later get-or-create.</summary>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task FinalizedSaga_GetOrCreate_NeverReplacesFinalResultUri( ) {
+        string sagaId = ISagaStateManager.GenerateSagaId( "isrc:FINALIZED-URI" );
+        IDatabase db = s_redis!.GetDatabase( );
+        await db.HashSetAsync( $"saga:{sagaId}", [
+            new HashEntry( "lookupKey", "isrc:FINALIZED-URI" ),
+            new HashEntry( "lookupType", "IsrcLookup" ),
+            new HashEntry( "lookupValue", "FINALIZED-URI" ),
+            new HashEntry( "finalizeClaimed", "True" ),
+            new HashEntry( "finalizeClaimedAt", DateTimeOffset.UtcNow.AddHours( -1 ).ToUnixTimeMilliseconds( ) ),
+            new HashEntry( "finalResultUri", "at://durable/final" ),
+            new HashEntry( "instanceToken", "final-instance" ) ] );
+
+        LookupSagaState current = await _sagaManager.GetOrCreateAsync(
+            sagaId, "isrc:FINALIZED-URI", LookupRequestType.IsrcLookup, "FINALIZED-URI",
+            cancellationToken: TestContext.CancellationToken );
+
+        Assert.AreEqual( "at://durable/final", current.FinalResultUri );
+        Assert.AreEqual( "final-instance", current.InstanceToken );
+    }
+
     /// <summary>The shared Redis connection used by the saga manager under test.</summary>
     private static IConnectionMultiplexer? s_redis;
 
@@ -307,6 +458,199 @@ public class RedisSagaStateManagerTests {
         Assert.AreEqual( finalUri, saga.FinalResultUri );
     }
 
+    /// <summary>The fenced final URI remains first-writer-wins and is idempotent for the same URI.</summary>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task TrySetFinalResultUriAsync_PreservesFirstWriter( ) {
+        string lookupKey = "isrc:FIRSTWRITER0001";
+        string sagaId = ISagaStateManager.GenerateSagaId( lookupKey );
+        LookupSagaState saga = await _sagaManager.GetOrCreateAsync(
+            sagaId, lookupKey, LookupRequestType.IsrcLookup, "FIRSTWRITER0001",
+            cancellationToken: TestContext.CancellationToken );
+
+        SagaFinalResultWriteOutcome first = await _sagaManager.TrySetFinalResultUriAsync(
+            sagaId, "at://did:plc:test/link/first", saga.InstanceToken!, TestContext.CancellationToken );
+        SagaFinalResultWriteOutcome idempotentReplay = await _sagaManager.TrySetFinalResultUriAsync(
+            sagaId, "at://did:plc:test/link/first", saga.InstanceToken!, TestContext.CancellationToken );
+        SagaFinalResultWriteOutcome conflictingWriter = await _sagaManager.TrySetFinalResultUriAsync(
+            sagaId, "at://did:plc:test/link/second", saga.InstanceToken!, TestContext.CancellationToken );
+
+        Assert.AreEqual( SagaFinalResultWriteOutcome.Stored, first );
+        Assert.AreEqual( SagaFinalResultWriteOutcome.Idempotent, idempotentReplay );
+        Assert.AreEqual( SagaFinalResultWriteOutcome.Conflict, conflictingWriter );
+        Assert.AreEqual( "at://did:plc:test/link/first",
+            (await _sagaManager.GetAsync( sagaId, TestContext.CancellationToken ))!.FinalResultUri );
+    }
+
+    /// <summary>Partial-result mutations renew the core hash TTL just like other saga writes.</summary>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task PartialResultMutations_RefreshSagaTtl( ) {
+        const string SagaId = "partial-ttl-refresh";
+        LookupSagaState saga = await _sagaManager.GetOrCreateAsync(
+            SagaId, "isrc:PARTIALTTL001", LookupRequestType.IsrcLookup, "PARTIALTTL001",
+            cancellationToken: TestContext.CancellationToken );
+        IDatabase db = s_redis!.GetDatabase( );
+        _ = await db.KeyExpireAsync( $"saga:{SagaId}", TimeSpan.FromSeconds( 2 ) );
+
+        Assert.IsTrue( await _sagaManager.TrySetPartialResultUriAsync(
+            SagaId, "at://did:plc:test/link/partial", saga.InstanceToken!, TestContext.CancellationToken ) );
+        TimeSpan? afterUri = await db.KeyTimeToLiveAsync( $"saga:{SagaId}" );
+        Assert.IsNotNull( afterUri );
+        Assert.IsGreaterThan( TimeSpan.FromMinutes( 50 ), afterUri.Value );
+
+        _ = await db.KeyExpireAsync( $"saga:{SagaId}", TimeSpan.FromSeconds( 2 ) );
+        Assert.IsTrue( await _sagaManager.TrySetIsPartialAsync(
+            SagaId, true, saga.InstanceToken!, TestContext.CancellationToken ) );
+        TimeSpan? afterFlag = await db.KeyTimeToLiveAsync( $"saga:{SagaId}" );
+        Assert.IsNotNull( afterFlag );
+        Assert.IsGreaterThan( TimeSpan.FromMinutes( 50 ), afterFlag.Value );
+    }
+
+    /// <summary>
+    /// The secondaries marker renews the core saga TTL. Finalize claim/release and write-generation
+    /// advance/reset only fence an attempt, so they leave the remaining TTL untouched and a saga whose
+    /// writes keep failing still expires.
+    /// </summary>
+    /// <returns>A task that completes when the TTL has been checked after every mutation.</returns>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task GuardedControlMutations_OnlySecondariesMarkerRefreshesSagaTtl( ) {
+        const string SagaId = "guarded-control-ttl-refresh";
+        LookupSagaState saga = await _sagaManager.GetOrCreateAsync(
+            SagaId, "isrc:CONTROLTTL001", LookupRequestType.IsrcLookup, "CONTROLTTL001",
+            cancellationToken: TestContext.CancellationToken );
+        string token = saga.InstanceToken!;
+        IDatabase db = s_redis!.GetDatabase( );
+        string key = $"saga:{SagaId}";
+
+        _ = await db.KeyExpireAsync( key, TimeSpan.FromMinutes( 2 ) );
+        Assert.IsTrue( await _sagaManager.TryMarkSecondariesQueuedAsync(
+            SagaId, token, TestContext.CancellationToken ) );
+        await AssertTtlRenewedAsync( db, key );
+
+        // Shorten the TTL again before each fence so every mutation is checked on its own. Two minutes
+        // stays above the one-minute floor for claiming finalization and advancing the generation.
+        _ = await db.KeyExpireAsync( key, TimeSpan.FromMinutes( 2 ) );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, await _sagaManager.TryClaimFinalizeAsync(
+            SagaId, token, TestContext.CancellationToken ) );
+        await AssertTtlNotRenewedAsync( db, key, TimeSpan.FromMinutes( 2 ) );
+
+        _ = await db.KeyExpireAsync( key, TimeSpan.FromMinutes( 2 ) );
+        Assert.IsTrue( await _sagaManager.TryReleaseFinalizeClaimAsync(
+            SagaId, token, TestContext.CancellationToken ) );
+        await AssertTtlNotRenewedAsync( db, key, TimeSpan.FromMinutes( 2 ) );
+
+        _ = await db.KeyExpireAsync( key, TimeSpan.FromMinutes( 2 ) );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, await _sagaManager.TryAdvanceWriteGenerationAsync(
+            SagaId, 1, token, TestContext.CancellationToken ) );
+        await AssertTtlNotRenewedAsync( db, key, TimeSpan.FromMinutes( 2 ) );
+
+        _ = await db.KeyExpireAsync( key, TimeSpan.FromMinutes( 2 ) );
+        Assert.IsTrue( await _sagaManager.TryResetWriteGenerationAsync(
+            SagaId, 1, 0, token, TestContext.CancellationToken ) );
+        await AssertTtlNotRenewedAsync( db, key, TimeSpan.FromMinutes( 2 ) );
+    }
+
+    /// <summary>
+    /// A saga with under a minute of TTL left cannot be claimed for finalization: its PDS write could
+    /// race a replacement saga. The refusal is reported as expiring and leaves the TTL and claim marker
+    /// untouched. The same saga is claimable with more time left, or with no expiry at all. A claim that
+    /// is already held is reported as rejected even when the saga is about to expire.
+    /// </summary>
+    /// <returns>A task that completes when the claim has been checked at each TTL.</returns>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task TryClaimFinalizeAsync_WhenSagaIsAboutToExpire_RefusesWithoutChangingTtl( ) {
+        const string SagaId = "finalize-claim-ttl-floor";
+        LookupSagaState saga = await _sagaManager.GetOrCreateAsync(
+            SagaId, "isrc:CLAIMFLOOR001", LookupRequestType.IsrcLookup, "CLAIMFLOOR001",
+            cancellationToken: TestContext.CancellationToken );
+        string token = saga.InstanceToken!;
+        IDatabase db = s_redis!.GetDatabase( );
+        string key = $"saga:{SagaId}";
+
+        _ = await db.KeyExpireAsync( key, TimeSpan.FromSeconds( 10 ) );
+        Assert.AreEqual( SagaWriteGuardOutcome.SkippedExpiring, await _sagaManager.TryClaimFinalizeAsync(
+            SagaId, token, TestContext.CancellationToken ) );
+        await AssertTtlNotRenewedAsync( db, key, TimeSpan.FromSeconds( 10 ) );
+        Assert.IsFalse( await db.HashExistsAsync( key, "finalizeClaimed" ) );
+
+        _ = await db.KeyExpireAsync( key, TimeSpan.FromMinutes( 2 ) );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, await _sagaManager.TryClaimFinalizeAsync(
+            SagaId, token, TestContext.CancellationToken ) );
+        Assert.IsTrue( await _sagaManager.TryReleaseFinalizeClaimAsync(
+            SagaId, token, TestContext.CancellationToken ) );
+
+        Assert.IsTrue( await db.KeyPersistAsync( key ) );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, await _sagaManager.TryClaimFinalizeAsync(
+            SagaId, token, TestContext.CancellationToken ) );
+
+        _ = await db.KeyExpireAsync( key, TimeSpan.FromSeconds( 10 ) );
+        Assert.AreEqual( SagaWriteGuardOutcome.Rejected, await _sagaManager.TryClaimFinalizeAsync(
+            SagaId, token, TestContext.CancellationToken ) );
+    }
+
+    /// <summary>
+    /// A saga with under a minute of TTL left cannot advance its write generation: its partial PDS write
+    /// could race a replacement saga. The refusal is reported as expiring and leaves the TTL and stored
+    /// generation untouched. The same saga can advance with more time left, or with no expiry at all. A
+    /// generation that was already reached, or a stale token, is reported as rejected even when the
+    /// saga is about to expire.
+    /// </summary>
+    /// <returns>A task that completes when the advance has been checked at each TTL.</returns>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task TryAdvanceWriteGenerationAsync_WhenSagaIsAboutToExpire_RefusesWithoutChangingTtl( ) {
+        const string SagaId = "write-generation-ttl-floor";
+        LookupSagaState saga = await _sagaManager.GetOrCreateAsync(
+            SagaId, "isrc:GENFLOOR001", LookupRequestType.IsrcLookup, "GENFLOOR001",
+            cancellationToken: TestContext.CancellationToken );
+        string token = saga.InstanceToken!;
+        IDatabase db = s_redis!.GetDatabase( );
+        string key = $"saga:{SagaId}";
+
+        _ = await db.KeyExpireAsync( key, TimeSpan.FromSeconds( 10 ) );
+        Assert.AreEqual( SagaWriteGuardOutcome.SkippedExpiring, await _sagaManager.TryAdvanceWriteGenerationAsync(
+            SagaId, 1, token, TestContext.CancellationToken ) );
+        await AssertTtlNotRenewedAsync( db, key, TimeSpan.FromSeconds( 10 ) );
+        Assert.IsFalse( await db.HashExistsAsync( key, "writeGeneration" ) );
+
+        _ = await db.KeyExpireAsync( key, TimeSpan.FromMinutes( 2 ) );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, await _sagaManager.TryAdvanceWriteGenerationAsync(
+            SagaId, 1, token, TestContext.CancellationToken ) );
+        await AssertTtlNotRenewedAsync( db, key, TimeSpan.FromMinutes( 2 ) );
+
+        Assert.IsTrue( await db.KeyPersistAsync( key ) );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, await _sagaManager.TryAdvanceWriteGenerationAsync(
+            SagaId, 2, token, TestContext.CancellationToken ) );
+        Assert.IsNull( await db.KeyTimeToLiveAsync( key ), "Advancing must not give a persistent saga an expiry" );
+
+        _ = await db.KeyExpireAsync( key, TimeSpan.FromSeconds( 10 ) );
+        Assert.AreEqual( SagaWriteGuardOutcome.Rejected, await _sagaManager.TryAdvanceWriteGenerationAsync(
+            SagaId, 2, token, TestContext.CancellationToken ) );
+        Assert.AreEqual( SagaWriteGuardOutcome.Rejected, await _sagaManager.TryAdvanceWriteGenerationAsync(
+            SagaId, 3, "stale-token", TestContext.CancellationToken ) );
+        Assert.AreEqual( 2, (int)await db.HashGetAsync( key, "writeGeneration" ) );
+    }
+
+    private static async Task AssertTtlRenewedAsync( IDatabase db, string key ) {
+        TimeSpan? ttl = await db.KeyTimeToLiveAsync( key );
+        Assert.IsNotNull( ttl );
+        Assert.IsGreaterThan( TimeSpan.FromMinutes( 50 ), ttl.Value );
+    }
+
+    /// <summary>Asserts that a key still carries no more than the shortened TTL set by the test.</summary>
+    /// <param name="db">The Redis database holding the key.</param>
+    /// <param name="key">The saga key to inspect.</param>
+    /// <param name="shortenedTtl">The TTL the test set before the mutation.</param>
+    /// <returns>A task that completes when the TTL has been checked.</returns>
+    private static async Task AssertTtlNotRenewedAsync( IDatabase db, string key, TimeSpan shortenedTtl ) {
+        TimeSpan? ttl = await db.KeyTimeToLiveAsync( key );
+        Assert.IsNotNull( ttl );
+        Assert.IsLessThanOrEqualTo( shortenedTtl, ttl.Value );
+    }
+
     /// <summary>
     /// Verifies deleting a saga returns true and removes the saga and its provider states so a
     /// subsequent fetch returns null.
@@ -538,7 +882,7 @@ public class RedisSagaStateManagerTests {
     /// </summary>
     [TestMethod]
     [Timeout( 30000, CooperativeCancellation = true )]
-    public async Task InitializeProviderStatesAsync_PreservesExistingProviderState( ) {
+    public async Task TryInitializeProviderStatesAsync_PreservesExistingProviderState( ) {
         // Arrange
         string lookupKey = "isrc:USRC12345678";
         string sagaId = ISagaStateManager.GenerateSagaId( lookupKey );
@@ -563,7 +907,7 @@ public class RedisSagaStateManagerTests {
         await _sagaManager.UpdateProviderStateAsync( sagaId, completedState, TestContext.CancellationToken );
 
         // Act - re-initialize including the already-completed provider
-        await _sagaManager.InitializeProviderStatesAsync(
+        await _sagaManager.TryInitializeProviderStatesAsync(
             sagaId,
             [SupportedProviders.Spotify, SupportedProviders.AppleMusic],
             TestContext.CancellationToken

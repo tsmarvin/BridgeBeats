@@ -30,6 +30,7 @@ services:
       - MAX_RECORDS_PER_RUN=${MAX_RECORDS_PER_RUN:-100}
       - IDENTITY_CONNECTION_STRING=${IDENTITY_CONNECTION_STRING:-Data Source=/app/data/bridgebeats.db}
       - RATE_LIMIT_REQUESTS_PER_HOUR=${RATE_LIMIT_REQUESTS_PER_HOUR:-20}
+      - OAUTH_TRUSTED_PROXY_HOST=${OAUTH_TRUSTED_PROXY_HOST-bridgebeats-caddy}
     volumes:
       - ./data/app:/app/data # Persistent data directory (sqlite + Aspire store)
       - ./logs:/app/data/logs # Logs bind-mounted to host for easy access
@@ -60,22 +61,31 @@ services:
           memory: 256M
 
   redis:
-    image: redis:8-alpine
+    image: redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
     container_name: bridgebeats-redis
     restart: unless-stopped
+    stop_grace_period: 60s
     networks:
       - internal
     command:
       - sh
       - -c
       - |
+        cat <<'EOF' > /tmp/redis.conf
+        save ""
+        appendonly yes
+        aof-use-rdb-preamble yes
+        auto-aof-rewrite-percentage 100
+        auto-aof-rewrite-min-size 256mb
+        no-appendfsync-on-rewrite yes
+        aof-load-truncated yes
+        aof-load-corrupt-tail-max-size 1048576
+        EOF
         if [ -f /run/secrets/redis_password ]; then
           password=$$(head -n 1 /run/secrets/redis_password | tr -d '\015\012')
-          printf 'requirepass %s\nappendonly yes\n' "$$password" > /tmp/redis.conf
-          exec redis-server /tmp/redis.conf
-        else
-          exec redis-server --appendonly yes
+          printf 'requirepass %s\n' "$$password" >> /tmp/redis.conf
         fi
+        exec redis-server /tmp/redis.conf
     volumes:
       - ./data/redis:/data
       - ./secrets/redis_password.txt:/run/secrets/redis_password:ro
@@ -91,8 +101,8 @@ services:
           fi
       interval: 10s
       timeout: 5s
-      retries: 5
-      start_period: 10s
+      retries: 10
+      start_period: 120s
     deploy:
       resources:
         limits:
@@ -103,7 +113,7 @@ services:
           memory: 64M
 
   bridgebeats-pds:
-    image: ghcr.io/bluesky-social/pds:latest
+    image: ghcr.io/bluesky-social/pds:latest@sha256:8e58b79746da8a0e85698aa7ba9b53e508b94db2021d963653b6d1bfc14889c6
     container_name: bridgebeats-pds
     restart: unless-stopped
     networks:

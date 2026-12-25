@@ -92,7 +92,7 @@ public class SagaFinalizeClaimIntegrationTests {
     [Timeout( 30000, CooperativeCancellation = true )]
     public async Task Finalize_UnderConcurrentTriggers_WritesExactlyOnce( ) {
         // Arrange - seed one complete, finalizable saga
-        _ = await _sagaManager.GetOrCreateAsync(
+        LookupSagaState seededSaga = await _sagaManager.GetOrCreateAsync(
             TestSagaId, TestLookupKey, LookupRequestType.IsrcLookup, "USRC99999001",
             QueuePriority.Interactive, TestContext.CancellationToken
         );
@@ -110,7 +110,7 @@ public class SagaFinalizeClaimIntegrationTests {
             } );
 
         // Build a complete saga fixture with one successful provider
-        string resultJson = """{"isrc":"USRC99999001","trackName":"Race Test","artistName":"Test","url":"https://spotify.com/t/1"}""";
+        string resultJson = """{"externalId":"USRC99999001","title":"Race Test","artist":"Test","url":"https://spotify.com/t/1"}""";
         LookupSagaState completeSaga = new( ) {
             SagaId = TestSagaId,
             LookupKey = TestLookupKey,
@@ -128,7 +128,8 @@ public class SagaFinalizeClaimIntegrationTests {
                 )
             },
             FinalResultUri = null,
-            IsPartial = false
+            IsPartial = false,
+            InstanceToken = seededSaga.InstanceToken
         };
 
         // Build all mocks needed by SagaCoordinatorBackgroundService
@@ -154,28 +155,28 @@ public class SagaFinalizeClaimIntegrationTests {
             .Setup( s => s.GetAsync( TestSagaId, It.IsAny<CancellationToken>( ) ) )
             .ReturnsAsync( completeSaga );
         _ = sagaMgrWrapper
-            .Setup( s => s.TryClaimFinalizeAsync( TestSagaId, It.IsAny<CancellationToken>( ) ) )
-            .Returns( ( string _, CancellationToken ct ) => _sagaManager.TryClaimFinalizeAsync( TestSagaId, ct ) );
+            .Setup( s => s.TryClaimFinalizeAsync( TestSagaId, seededSaga.InstanceToken!, It.IsAny<CancellationToken>( ) ) )
+            .Returns( ( string _, string _, CancellationToken ct ) => _sagaManager.TryClaimFinalizeAsync( TestSagaId, seededSaga.InstanceToken!, ct ) );
         _ = sagaMgrWrapper
-            .Setup( s => s.ReleaseFinalizeClaimAsync( TestSagaId, It.IsAny<CancellationToken>( ) ) )
-            .Returns( ( string _, CancellationToken ct ) => _sagaManager.ReleaseFinalizeClaimAsync( TestSagaId, ct ) );
+            .Setup( s => s.TryReleaseFinalizeClaimAsync( TestSagaId, seededSaga.InstanceToken!, It.IsAny<CancellationToken>( ) ) )
+            .Returns( ( string _, string _, CancellationToken ct ) => _sagaManager.TryReleaseFinalizeClaimAsync( TestSagaId, seededSaga.InstanceToken!, ct ) );
         _ = sagaMgrWrapper
-            .Setup( s => s.TryAdvanceWriteGenerationAsync( TestSagaId, It.IsAny<int>( ), It.IsAny<CancellationToken>( ) ) )
-            .Returns( ( string _, int gen, CancellationToken ct ) => _sagaManager.TryAdvanceWriteGenerationAsync( TestSagaId, gen, ct ) );
+            .Setup( s => s.TryAdvanceWriteGenerationAsync( TestSagaId, It.IsAny<int>( ), seededSaga.InstanceToken!, It.IsAny<CancellationToken>( ) ) )
+            .Returns( ( string _, int gen, string _, CancellationToken ct ) => _sagaManager.TryAdvanceWriteGenerationAsync( TestSagaId, gen, seededSaga.InstanceToken!, ct ) );
         _ = sagaMgrWrapper
-            .Setup( s => s.ResetWriteGenerationAsync( TestSagaId, It.IsAny<int>( ), It.IsAny<int>( ), It.IsAny<CancellationToken>( ) ) )
-            .Returns( ( string _, int advTo, int prior, CancellationToken ct ) => _sagaManager.ResetWriteGenerationAsync( TestSagaId, advTo, prior, ct ) );
-        _ = sagaMgrWrapper
-            .Setup( s => s.SetFinalResultUriAsync( It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ) )
-            .Returns( Task.CompletedTask );
-        _ = sagaMgrWrapper
-            .Setup( s => s.SetIsPartialAsync( It.IsAny<string>( ), It.IsAny<bool>( ), It.IsAny<CancellationToken>( ) ) )
-            .Returns( Task.CompletedTask );
-        _ = sagaMgrWrapper
-            .Setup( s => s.DeleteAsync( It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ) )
+            .Setup( s => s.TryResetWriteGenerationAsync( TestSagaId, It.IsAny<int>( ), It.IsAny<int>( ), seededSaga.InstanceToken!, It.IsAny<CancellationToken>( ) ) )
             .ReturnsAsync( true );
         _ = sagaMgrWrapper
-            .Setup( s => s.TryMarkSecondariesQueuedAsync( It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ) )
+            .Setup( s => s.TrySetFinalResultUriAsync( It.IsAny<string>( ), It.IsAny<string>( ), seededSaga.InstanceToken!, It.IsAny<CancellationToken>( ) ) )
+            .ReturnsAsync( SagaFinalResultWriteOutcome.Stored );
+        _ = sagaMgrWrapper
+            .Setup( s => s.TrySetIsPartialAsync( It.IsAny<string>( ), It.IsAny<bool>( ), seededSaga.InstanceToken!, It.IsAny<CancellationToken>( ) ) )
+            .ReturnsAsync( true );
+        _ = sagaMgrWrapper
+            .Setup( s => s.TryDeleteAsync( It.IsAny<string>( ), seededSaga.InstanceToken!, It.IsAny<CancellationToken>( ) ) )
+            .ReturnsAsync( true );
+        _ = sagaMgrWrapper
+            .Setup( s => s.TryMarkSecondariesQueuedAsync( It.IsAny<string>( ), seededSaga.InstanceToken!, It.IsAny<CancellationToken>( ) ) )
             .ReturnsAsync( false ); // ISRC saga: secondaries guard returns false (no fan-out)
 
         // N = 8 concurrent acquirers through a release gate
@@ -195,7 +196,8 @@ public class SagaFinalizeClaimIntegrationTests {
                 resultCombiner,
                 queueResolverMock.Object,
                 enabledProviders,
-                loggerMock.Object
+                loggerMock.Object,
+                Mock.Of<IRefreshReviewStore>( )
             );
 
             // All paths converge on WriteFinalResultAsync internally; invoke via polling path
@@ -246,25 +248,25 @@ public class SagaFinalizeClaimIntegrationTests {
         );
 
         // First acquisition must succeed
-        bool firstClaimed = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
-        Assert.IsTrue( firstClaimed, "First acquisition must succeed" );
+        SagaWriteGuardOutcome firstClaim = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, firstClaim, "First acquisition must succeed" );
 
         // Release the claim
         await _sagaManager.ReleaseFinalizeClaimAsync( TestSagaId, TestContext.CancellationToken );
 
         // Re-acquisition after release must succeed
-        bool reacquired = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
-        Assert.IsTrue( reacquired, "Re-acquisition after release must succeed" );
+        SagaWriteGuardOutcome reacquired = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, reacquired, "Re-acquisition after release must succeed" );
 
         // A further acquisition WITHOUT an intervening release must fail
-        bool duplicateClaimed = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
-        Assert.IsFalse( duplicateClaimed, "A second acquisition without a release must fail" );
+        SagaWriteGuardOutcome duplicateClaim = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
+        Assert.AreEqual( SagaWriteGuardOutcome.Rejected, duplicateClaim, "A second acquisition without a release must fail" );
     }
 
     /// <summary>
     /// Negative control for the failure-retry test: a finalize that succeeds does NOT leave the
     /// claim releasable for a second winner. After success the claim remains held, so a subsequent
-    /// TryClaimFinalizeAsync returns false.
+    /// TryClaimFinalizeAsync is rejected.
     /// </summary>
     [TestMethod]
     [Timeout( 30000, CooperativeCancellation = true )]
@@ -276,14 +278,14 @@ public class SagaFinalizeClaimIntegrationTests {
         );
 
         // Act - first caller wins the claim and does NOT release it on success
-        bool firstClaimed = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
-        Assert.IsTrue( firstClaimed, "First caller must win the claim" );
+        SagaWriteGuardOutcome firstClaim = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, firstClaim, "First caller must win the claim" );
 
         // No ReleaseFinalizeClaimAsync call (simulating the success path)
 
         // Assert - a second caller cannot acquire the claim
-        bool secondClaimed = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
-        Assert.IsFalse( secondClaimed,
+        SagaWriteGuardOutcome secondClaim = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
+        Assert.AreEqual( SagaWriteGuardOutcome.Rejected, secondClaim,
             "Second caller must NOT acquire the claim after a successful finalization (claim is retained on success)" );
     }
 
@@ -301,8 +303,8 @@ public class SagaFinalizeClaimIntegrationTests {
             null, TestContext.CancellationToken
         );
 
-        bool firstClaimed = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
-        Assert.IsTrue( firstClaimed );
+        SagaWriteGuardOutcome firstClaim = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, firstClaim );
 
         // Simulate: the first delivery wrote the final URI
         await _sagaManager.SetFinalResultUriAsync(
@@ -319,10 +321,10 @@ public class SagaFinalizeClaimIntegrationTests {
             } );
 
         // Act - simulate re-delivery: claim attempt must fail (claim still held from first delivery)
-        bool redeliveryClaimed = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
+        SagaWriteGuardOutcome redeliveryClaim = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
 
         // Assert - re-delivery cannot acquire the claim
-        Assert.IsFalse( redeliveryClaimed,
+        Assert.AreEqual( SagaWriteGuardOutcome.Rejected, redeliveryClaim,
             "Re-delivery must not acquire the finalize claim after a successful first delivery" );
 
         // Assert - zero storage calls from the re-delivery path
@@ -344,10 +346,10 @@ public class SagaFinalizeClaimIntegrationTests {
         );
 
         // Act
-        bool claimed = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
+        SagaWriteGuardOutcome claim = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
 
         // Assert
-        Assert.IsTrue( claimed, "First delivery must successfully acquire the finalize claim" );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, claim, "First delivery must successfully acquire the finalize claim" );
     }
 
 

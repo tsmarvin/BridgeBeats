@@ -34,18 +34,25 @@ The relevant settings live under the `BridgeBeats` configuration section:
 |---|---|---|
 | `ATProtoIdentifier` | — | The ATProto handle or DID that posts records. |
 | `ATProtoPassword` | — | The ATProto password or app password. Use an app password. |
-| `CacheDays` | `7` | Pointer lifetime and freshness window, in days. |
+| `CacheDays` | `7` (Web) / `30` (Maintenance) | Pointer lifetime and freshness window, in days. |
+| `BootstrapIntervalHours` | `6` (Maintenance) | Hours between Maintenance PDS-to-Redis cache bootstrap/TTL-refresh passes. Must be positive and strictly less than `0.40 * CacheDays * 24`. |
 | `RedisConnectionString` | — | Redis connection (supplied by Aspire in development). |
-| `RefreshIntervalHours` | `24` | Hours between stale-cache refresh sweeps. |
-| `MaxRecordsPerRun` | `100` | Maximum stale records re-enqueued per refresh sweep. |
+| `RefreshIntervalHours` | `6` (Maintenance) | Hours between stale-cache refresh sweeps in the Maintenance worker. |
+| `MaxRecordsPerRun` | `500` (Maintenance) | Maximum stale records re-enqueued per refresh sweep in the Maintenance worker. |
 
-Defaults are from `src/BridgeBeats.Web/Configuration/AppSettings.cs`. Use an ATProto app password
-rather than your main account password.
+`CacheDays` defaults to `7` in `src/BridgeBeats.Web/Configuration/AppSettings.cs` and `30` in
+`src/BridgeBeats.Worker.Maintenance/Program.cs`; `BootstrapIntervalHours`, `RefreshIntervalHours`,
+and `MaxRecordsPerRun` are Maintenance worker settings defined in
+`src/BridgeBeats.Worker.Maintenance/Program.cs`. At Maintenance startup, `BootstrapIntervalHours` is
+validated to be positive and strictly below `0.40 * CacheDays * 24` (the minimum per-record jittered
+TTL refresh threshold) so the configured timer period does not exceed the shortest `40%`
+remaining-TTL window (leave extra margin in practice for pass runtime and transient failures). Use an
+ATProto app password rather than your main account password.
 
 ### Stale-cache refresh sweep
 
-The `StaleCacheRefreshBackgroundService` (in `BridgeBeats.Worker.CacheBootstrap`) runs on a
-periodic timer, defaulting to every 24 hours (`RefreshIntervalHours`). Each run queries Redis for
+The `StaleCacheRefreshBackgroundService` (in `BridgeBeats.Worker.Maintenance`) runs on a
+periodic timer, defaulting to every 6 hours (`RefreshIntervalHours`). Each run queries Redis for
 the oldest stale or expired media-link records and re-enqueues up to `MaxRecordsPerRun` of them at
 bulk priority. The provider workers process these lookups and write refreshed records back to the
 PDS, after which the cache pointer TTLs are renewed. This sweep causes the cache to converge toward
@@ -62,16 +69,16 @@ in the class):
 
 | Key pattern | Holds | Example |
 |---|---|---|
-| `lookup:isrc:{ISRC}` | Record URI, keyed by upper-cased ISRC | `lookup:isrc:USRC17607839` |
-| `lookup:upc:{UPC}` | Record URI, keyed by upper-cased UPC | `lookup:upc:00602537518357` |
+| `lookup:isrc:{ISRC}` | Record URI, keyed by sanitized canonical uppercase ISRC | `lookup:isrc:USRC17607839` |
+| `lookup:upc:{UPC}` | Record URI, keyed by sanitized canonical uppercase UPC | `lookup:upc:00602537518357` |
 | `lookup:url:{urlHash}` | Record URI, keyed by hashed input URL | `lookup:url:abc123...` |
-| `lookup:card:{cardId}` | Record URI, keyed by card id | `lookup:card:xyz789` |
+| `lookup:card:{cardId}` | Record URI, keyed by URI-derived card id (plus canonical generated card id for historical URIs) | `lookup:card:xyz789` |
 | `lookup:provider:{provider}:{id}` | Record URI, keyed by provider and provider id | `lookup:provider:Spotify:track123` |
 | `lookup:metadata:{metadataHash}` | Record URI, keyed by hashed title/artist | `lookup:metadata:def456...` |
-| `meta:{rkey}` | Per-entry bookkeeping (JSON: rkey, cardId, recordUri, createdAt, lastLookedUpAt) | `meta:track:USRC17607839` |
-| `keys:{rkey}` | Set of all keys written for an entry, for refresh and cleanup | `keys:track:USRC17607839` |
+| `meta:{rkey}` | Per-entry bookkeeping (JSON: rkey, cardId, recordUri, indexVersion, createdAt, lastLookedUpAt) | `meta:track:USRC17607839` |
+| `keys:{rkey}` | Set of all keys owned by an entry, for refresh and cleanup | `keys:track:USRC17607839` |
 
-Every key written for an entry shares a TTL of `CacheDays` and is recorded in the entry's
+Every key owned by an entry shares a TTL of `CacheDays` and is recorded in the entry's
 `keys:{rkey}` set so the whole set can be refreshed or removed together.
 
 ### Lookup flow
@@ -84,32 +91,88 @@ Every key written for an entry shares a TTL of `CacheDays` and is recorded in th
 2. Reads the pointer from Redis. On a hit, fetches the body from the PDS.
 3. Returns the result, its record URI, and an `isStale` flag.
 
-The ISRC and UPC lookups add a fallback: on a Redis pointer miss they derive the expected record URI
-from the external id and query the PDS directly, re-indexing in Redis when the record is found. A
-record present on the PDS but missing from Redis can still be served.
+The ISRC and UPC lookups normalize external IDs to canonical uppercase ASCII (`[A-Z0-9-]`) via
+`RecordKeyGenerator.TrySanitizeExternalId` before reading `lookup:isrc:{canonicalId}` or
+`lookup:upc:{canonicalId}`. On a Redis pointer miss they fall back to probing the PDS directly in
+order:
+
+1. Canonical uppercase rkey first (`{track|album}:{canonicalId}`).
+2. Only if the canonical probe returns null, distinct legacy rkey candidates in order: lowercase
+   (`{track|album}:{canonicalId.ToLowerInvariant()}`) when different from `canonicalId`, followed by
+   the case-preserved sanitized input (`RecordKeyGenerator.TrySanitizeExternalIdPreservingCase`) when
+   different from both uppercase and lowercase.
+3. When any candidate hits on the PDS, `AddInputLinksCoreAsync(recordUri, result, forceRebuild: true)`
+   force-rebuilds all Redis lookup pointers for the matched `recordUri` (even if `meta:{rkey}` still
+   has remaining TTL above its refresh threshold). That preserves any historical PDS URI `rkey` while
+   writing the canonical uppercase `lookup:isrc:{canonicalId}` / `lookup:upc:{canonicalId}` pointer
+   so subsequent lookups resolve directly in Redis without repeating the PDS fallback.
 
 ### Staleness
 
-`CheckRecordFreshness` marks a record stale when either condition holds:
+`CheckRecordFreshness` marks a record stale on age alone: the record is stale when its `lookedUpAt`
+timestamp is older than `CacheDays`. Nothing else drives the freshness check.
 
-- The record's `lookedUpAt` is older than `CacheDays`, or
-- The record is partial (`isPartial` is `true`).
+Partiality does not affect cache freshness. Interactive lookups may publish an interim PDS result
+while secondary provider legs are outstanding so their synchronous waiters can receive available
+links. The terminal write replaces that interim body once every leg reaches a terminal state.
 
-Partial results are always treated as stale-eligible so callers re-enter the lookup path and wait for
-the complete result rather than serving a partial result as final.
+Maintenance refreshes are different: a pending refresh context suppresses all interim PDS writes.
+The saga still records each provider leg independently, and only failed legs are retried. Once all
+legs are terminal, one refresh write preserves every successful sibling result even if another
+provider exhausted its retries. Only a refresh with no successful provider result is promoted to the
+unresolved-review workflow. Thus one provider outage neither discards other providers nor causes an
+incomplete refresh body to replace the currently served record.
 
 ### Storage flow
 
-`CacheResultAsync` stores and indexes a result:
+Storing and indexing a result proceeds in two stages:
 
-1. Writes the body to the ATProto PDS first, with a deterministic rkey (the durable step).
-2. Removes any stale lookup keys recorded under `keys:{rkey}`.
-3. Calls `AddInputLinksAsync` to write the full pointer set: a `meta:{rkey}` record, a `lookup:card:`
-   pointer, `lookup:url:` pointers for every input and provider URL, ISRC or UPC pointers from each
-   provider's external id, title/artist metadata pointers, and provider-id pointers.
+1. The saga coordinator writes the result body to the ATProto PDS first via
+   `ATProtoStorageService.StoreMediaLinkResultAsync`, using a deterministic rkey (the durable step).
+2. The coordinator then calls `RedisMediaLinkCache.IndexResultAsync`, which removes any stale lookup
+   keys recorded under `keys:{rkey}` and rebuilds the full pointer set (`forceRebuild: true`) using
+   the authoritative `rkey` extracted from `at://{did}/{collection}/{rkey}` (falling back to
+   `RecordKeyGenerator.GenerateRkey` if the URI is not a valid three-segment AT-URI):
+   - **Dual `lookup:card:` indexing for historical URIs**: always writes `lookup:card:{GenerateCardId(rkey)}`
+     for the URI `rkey`, and when `RecordKeyGenerator.TryGenerateRkey(result, out generatedRkey)`
+     produces a canonical `rkey` that differs from the URI `rkey` (such as historical `track:---` or
+     lowercase `track:usrc12345678` records), also writes `lookup:card:{GenerateCardId(generatedRkey)}`
+     pointing to the same `recordUri` so both legacy card links and newly minted
+     `OpenGraphCardService` share links resolve from Redis after restarts.
+   - `lookup:url:` pointers for every input and provider URL.
+   - Canonical uppercase ISRC or UPC pointers per provider (`lookupResult.IsAlbum ?? rkey.StartsWith("album:")`
+     chooses `lookup:upc:` vs `lookup:isrc:`, so explicit `true`/`false` wins per provider while
+     `IsAlbum == null` inherits the record's own `album:` or `track:` kind).
+   - Title/artist metadata pointers and provider-id pointers.
+   - The `keys:{rkey}` tracking set, and finally `meta:{rkey}` (stamped with `indexVersion: 2`) last
+     as the commit marker.
 
-When an entry for the same record already exists with the same record URI, `AddInputLinksAsync`
-refreshes the TTLs on the existing keys and skips the rewrite.
+During periodic cache bootstrap (`AddInputLinksAsync`, `forceRebuild: false`), extracting the
+authoritative `rkey` directly from `recordUri` preserves historical PDS record keys and card IDs:
+
+- **Steady-state jittered TTL refresh (`indexVersion >= 2`)**: when `meta:{rkey}` already exists with
+  the same `recordUri` and current `indexVersion`, and its remaining TTL is at or above the record's
+  deterministic refresh threshold—jittered uniformly across 40%–60% of `CacheDays` via a SHA-256 hash
+  of `rkey` so bootstrap `EXPIRE` refreshes spread across runs instead of spiking on one
+  pass—`AddInputLinksAsync` skips all writes and `EXPIRE` commands. Once the remaining TTL drops
+  below that threshold (or if `meta:{rkey}` has no TTL), it refreshes the secondary keys and
+  `keys:{rkey}` in a pipelined batch followed by `meta:{rkey}`, falling back to an ownership-safe
+  pointer rebuild if the tracking set or any tracked key is missing.
+- **Ownership-safe conditional pointer writes**: whenever a non-forced bootstrap or partial-repair
+  pass (`forceRebuild: false`) writes secondary lookup pointers, each key is updated via an atomic
+  Lua script that writes/refreshes the key only if it is currently absent or already points to the
+  same `recordUri`. Keys owned by a different record URI are neither overwritten nor recorded in
+  `keys:{rkey}`, preventing an older record's repair pass from hijacking a shared URL, metadata, or
+  provider pointer owned by a newer record. Explicit writes (`IndexResultAsync` and PDS-fallback
+  repair, `forceRebuild: true`) continue to use unconditional `SET` to take ownership.
+- **One-time `IndexVersion` migration (`indexVersion < 2`)**: legacy pre-v2 `meta:{rkey}` entries
+  (including JSON written before `indexVersion` existed, which deserializes as `0`) bypass the TTL
+  skip/refresh fast path even above the refresh threshold, snapshot `keys:{rkey}` and the raw
+  `meta:{rkey}` value before rebuilding pointers, atomically check-and-delete any obsolete keys that
+  still point to `recordUri` while `meta:{rkey}` remains unchanged, and atomically commit the
+  replaced `keys:{rkey}` set and `indexVersion: 2` `meta:{rkey}` only if no concurrent
+  `IndexResultAsync` upgraded `meta:{rkey}` in the meantime. Forced PDS-fallback repairs also clean
+  up obsolete owned pointers from any pre-existing `keys:{rkey}` set.
 
 ### Record key generation
 
@@ -117,8 +180,9 @@ Record keys (rkeys) are deterministic, so the same logical content always maps t
 record and writes are idempotent (`src/BridgeBeats.Core/Infrastructure/Storage/RecordKeyGenerator.cs`):
 
 - **With an external id**: `album:{sanitizedUPC}` or `track:{sanitizedISRC}`. The id is sanitized to
-  letters, digits, and hyphen and used directly — it is not hashed.
-- **Without an external id**: `metadata:{hash}`, where the hash is the first 16 characters of the
+  canonical uppercase ASCII letters, digits, and hyphen (`[A-Z0-9-]`, at least one letter or digit,
+  up to 506 characters) and used directly — it is not hashed.
+- **Without a usable external id**: `metadata:{hash}`, where the hash is the first 16 characters of the
   lowercase base32 encoding of `SHA-256(title|artist|kind)`.
 
 The card id is the lowercase base32 encoding of `SHA-256(rkey)`, truncated to 32 characters, which

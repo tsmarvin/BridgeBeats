@@ -61,7 +61,7 @@ public class OpenGraphCardServiceTests {
     }
 
     /// <summary>
-    /// Verifies <see cref="OpenGraphCardService.StoreResult"/> stores a result and returns a card URL of the form
+    /// Verifies <see cref="OpenGraphCardService.StoreResult(MediaLinkResult)"/> stores a result and returns a card URL of the form
     /// <c>https://{domain}/card/{id}</c>.
     /// </summary>
     [TestMethod]
@@ -88,6 +88,126 @@ public class OpenGraphCardServiceTests {
 
         // Assert
         Assert.StartsWith( $"https://{domain}/card/", cardUrl, "Card URL should start with base URL" );
+    }
+
+    /// <summary>Restoring a historical card preserves its id even when no new record key can be generated.</summary>
+    [TestMethod]
+    public void StoreResult_ExplicitCardId_RestoresBlankMetadataUnderOriginalId( ) {
+        const string RecordUri = "at://did:plc:test/link.bridgebeats.lookup/track:---";
+        OpenGraphCardService service = new( "bridgebeats.link/", 1, 500, 10 );
+        MediaLinkResult result = new( );
+        result.Results[SupportedProviders.Spotify] = new MusicLookupResult { ExternalId = "---" };
+
+        string url = service.StoreResult( result, "original-card", RecordUri );
+
+        Assert.AreEqual( "https://bridgebeats.link/card/original-card", url );
+        Assert.AreSame( result, service.GetResult( "original-card" ) );
+        Assert.AreEqual( RecordUri, service.GetRecordUri( "original-card" ) );
+    }
+
+    /// <summary>Case and whitespace variants share a single entry even when the store is full.</summary>
+    [TestMethod]
+    public void StoreResult_CardIdVariants_UpdateWithoutEvictingAnotherCard( ) {
+        const string RecordUri = "at://did:plc:test/link.bridgebeats.lookup/track:usRc12345678";
+        OpenGraphCardService service = new( "bridgebeats.link", 1, 500, 2 );
+        MediaLinkResult other = MakeResult( "OTHER" );
+        MediaLinkResult replacement = MakeResult( "USRC12345678" );
+        _ = service.StoreResult( other, "other-card" );
+        string originalUrl = service.StoreResult( MakeResult( "usRc12345678" ), "  Original-Card ", RecordUri );
+
+        string updatedUrl = service.StoreResult( replacement, "ORIGINAL-CARD" );
+
+        Assert.AreEqual( "https://bridgebeats.link/card/original-card", originalUrl );
+        Assert.AreEqual( originalUrl, updatedUrl );
+        Assert.AreEqual( 2, service.Count );
+        Assert.AreSame( other, service.GetResult( "other-card" ) );
+        Assert.AreSame( replacement, service.GetResult( " original-CARD " ) );
+        Assert.AreEqual( RecordUri, service.GetRecordUri( " ORIGINAL-card " ) );
+    }
+
+    /// <summary>A generated-id write preserves an existing URI until another explicit recovery replaces it.</summary>
+    [TestMethod]
+    public void StoreResult_GeneratedId_PreservesRecoveredUriUntilExplicitlyUpdated( ) {
+        const string LegacyUri = "at://did:plc:test/link.bridgebeats.lookup/track:usRc12345678";
+        const string CanonicalUri = "at://did:plc:test/link.bridgebeats.lookup/track:USRC12345678";
+        OpenGraphCardService service = new( "bridgebeats.link", 1, 500, 10 );
+        MediaLinkResult original = MakeResult( "usRc12345678" );
+        string url = service.StoreResult( original );
+        string cardId = url.Split( '/' ).Last( );
+        Assert.IsNull( service.GetRecordUri( cardId ) );
+        _ = service.StoreResult( original, cardId, LegacyUri );
+
+        MediaLinkResult replacement = MakeResult( "USRC12345678" );
+        Assert.AreEqual( url, service.StoreResult( replacement ) );
+        Assert.AreSame( replacement, service.GetResult( cardId ) );
+        Assert.AreEqual( LegacyUri, service.GetRecordUri( cardId ) );
+
+        _ = service.StoreResult( replacement, cardId, CanonicalUri );
+        Assert.AreEqual( CanonicalUri, service.GetRecordUri( cardId ) );
+        Assert.AreEqual( 1, service.Count );
+    }
+
+    /// <summary>Missing and blank card ids have neither a stored result nor a record URI.</summary>
+    /// <param name="id">A missing or invalid card id.</param>
+    [TestMethod]
+    [DataRow( (string?)null )]
+    [DataRow( "" )]
+    [DataRow( "  " )]
+    [DataRow( "unknown" )]
+    public void GetResultAndRecordUri_MissingOrBlankId_ReturnNull( string? id ) {
+        OpenGraphCardService service = new( "bridgebeats.link", 1, 500, 10 );
+
+        Assert.IsNull( service.GetResult( id! ) );
+        Assert.IsNull( service.GetRecordUri( id! ) );
+    }
+
+    /// <summary>Generated and explicit ids share the same capacity limit and replacement behavior.</summary>
+    [TestMethod]
+    public void StoreResult_ExplicitCardId_EvictsAndReplacesInSharedStore( ) {
+        const string RecordUri = "at://did:plc:test/link.bridgebeats.lookup/track:USRC12345678";
+        OpenGraphCardService service = new( "bridgebeats.link", 1, 500, 1 );
+        MediaLinkResult original = MakeResult( "USRC12345678" );
+        string generatedId = service.StoreResult( original ).Split( '/' ).Last( );
+        _ = service.StoreResult( original, generatedId, RecordUri );
+        MediaLinkResult replacement = MakeResult( "USRC12345679" );
+
+        _ = service.StoreResult( MakeResult( "USRC12345678" ), "original-card" );
+        _ = service.StoreResult( replacement, "original-card" );
+
+        Assert.IsNull( service.GetResult( generatedId ) );
+        Assert.IsNull( service.GetRecordUri( generatedId ) );
+        Assert.AreSame( replacement, service.GetResult( "original-card" ) );
+        Assert.AreEqual( 1, service.Count );
+    }
+
+    /// <summary>A null result or null card id is rejected before storage.</summary>
+    [TestMethod]
+    public void StoreResult_ExplicitCardId_RejectsNullArguments( ) {
+        OpenGraphCardService service = new( "bridgebeats.link", 1, 500, 10 );
+
+        ArgumentNullException missingResult = Assert.ThrowsExactly<ArgumentNullException>(
+            ( ) => service.StoreResult( null!, "original-card" ) );
+        ArgumentNullException missingId = Assert.ThrowsExactly<ArgumentNullException>(
+            ( ) => service.StoreResult( new MediaLinkResult( ), null! ) );
+
+        Assert.AreEqual( "result", missingResult.ParamName );
+        Assert.AreEqual( "cardId", missingId.ParamName );
+        Assert.AreEqual( 0, service.Count );
+    }
+
+    /// <summary>An empty or whitespace card id is rejected before storage.</summary>
+    /// <param name="cardId">The invalid id.</param>
+    [TestMethod]
+    [DataRow( "" )]
+    [DataRow( "  " )]
+    public void StoreResult_ExplicitCardId_RejectsBlankId( string cardId ) {
+        OpenGraphCardService service = new( "bridgebeats.link", 1, 500, 10 );
+
+        ArgumentException error = Assert.ThrowsExactly<ArgumentException>(
+            ( ) => service.StoreResult( new MediaLinkResult( ), cardId ) );
+
+        Assert.AreEqual( "cardId", error.ParamName );
+        Assert.AreEqual( 0, service.Count );
     }
 
     /// <summary>

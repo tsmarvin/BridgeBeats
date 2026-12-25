@@ -29,6 +29,7 @@
     <PackageReference Include="Moq" Version="4.21.0" />
     <PackageReference Include="SSH.NET" Version="2026.0.1" />
     <PackageReference Include="Testcontainers.Redis" Version="4.17.0" />
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
   </ItemGroup>
 
   <ItemGroup>

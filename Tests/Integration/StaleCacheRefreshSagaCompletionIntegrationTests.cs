@@ -654,6 +654,6 @@ public class StaleCacheRefreshSagaCompletionIntegrationTests {
             SupportedProviders.Tidal      => TidalTrackUrl,
             _                             => "https://example.com/track/1"
         };
-        return $$$"""{"isrc":"{{{isrc}}}","trackName":"Test Track","artistName":"Test Artist","url":"{{{url}}}"}""";
+        return $$$"""{"externalId":"{{{isrc}}}","title":"Test Track","artist":"Test Artist","url":"{{{url}}}"}""";
     }
 }

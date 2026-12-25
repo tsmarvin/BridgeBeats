@@ -1437,7 +1437,7 @@ public class QueueProcessorBackgroundServiceTests {
         TimeSpan retryAfter = TimeSpan.FromSeconds( 60 );
 
         SetupNotRateLimited( );
-        SetupSagaNotComplete( request.SagaId ); // Need saga for PublishLookupCompletionAsync to get lookup key
+        SetupSagaNotComplete( request.SagaId ); // Need saga for PublishRateLimitSentinelAsync to get lookup key
         _ = _lookupServiceMock.Setup( l => l.GetInfoByISRCAsync( It.IsAny<string>( ) ) )
             .ThrowsAsync( new RetryAfterExceededException(
                 retryAfter,

@@ -26,19 +26,35 @@ public interface IOpenGraphCardService {
     string Domain { get; }
 
     /// <summary>
-    /// Stores a result for card rendering and returns the link to the stored card.
+    /// Stores a result for card rendering, preserving any recovered record URI on a live entry.
     /// </summary>
     /// <param name="result">The <see cref="MediaLinkResult"/> to back the card.</param>
     /// <returns>A link to the stored card, embedding the card id that <see cref="GetResult"/> reads back.</returns>
     string StoreResult( MediaLinkResult result );
 
     /// <summary>
+    /// Restores a result under an existing card id without deriving a new id from its metadata.
+    /// </summary>
+    /// <param name="result">The recovered result to back the card.</param>
+    /// <param name="cardId">The original id in the shared card link, trimmed and stored in lowercase.</param>
+    /// <param name="recordUri">The exact ATProto URI from recovery. When omitted, a live entry retains its URI.</param>
+    /// <returns>The public link to the restored card.</returns>
+    /// <exception cref="ArgumentNullException">The result or card id is null.</exception>
+    /// <exception cref="ArgumentException">The card id is empty or whitespace.</exception>
+    string StoreResult( MediaLinkResult result, string cardId, string? recordUri = null );
+
+    /// <summary>
     /// Retrieves a previously stored result by its card id.
     /// </summary>
-    /// <param name="id">The card id embedded in the link returned by <see cref="StoreResult"/>.</param>
+    /// <param name="id">The card id, matched without regard to case or surrounding whitespace.</param>
     /// <returns>
     /// The stored <see cref="MediaLinkResult"/>, or <see langword="null"/> when no result is
     /// stored under the given id or the entry has expired.
     /// </returns>
     MediaLinkResult? GetResult( string id );
+
+    /// <summary>Retrieves the exact ATProto record URI recovered for a card.</summary>
+    /// <param name="id">The card id, matched without regard to case or surrounding whitespace.</param>
+    /// <returns>The stored URI, or <see langword="null"/> for a missing or expired card or a card without a URI.</returns>
+    string? GetRecordUri( string id );
 }

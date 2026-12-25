@@ -306,10 +306,10 @@ public partial class ATProtoStorageService(
 
             providerResults.Add( new ProviderResultRecord(
                 provider: providerName,
-                artist: lookupResult.Artist,
-                title: lookupResult.Title,
-                url: lookupResult.URL,
-                marketRegion: lookupResult.MarketRegion,
+                artist: lookupResult.Artist ?? string.Empty,
+                title: lookupResult.Title ?? string.Empty,
+                url: lookupResult.URL ?? string.Empty,
+                marketRegion: string.IsNullOrWhiteSpace( lookupResult.MarketRegion ) ? "us" : lookupResult.MarketRegion,
                 externalId: string.IsNullOrEmpty( lookupResult.ExternalId ) ? null : lookupResult.ExternalId,
                 artUrl: string.IsNullOrEmpty( lookupResult.ArtUrl ) ? null : lookupResult.ArtUrl,
                 isAlbum: lookupResult.IsAlbum

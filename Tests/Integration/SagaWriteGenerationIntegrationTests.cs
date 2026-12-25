@@ -16,8 +16,9 @@ namespace BridgeBeats.Tests.Integration;
 /// Integration tests for the write-generation compare-and-set (CAS) guard against a real Redis
 /// instance. Verifies that concurrent handlers for the same generation level produce exactly one
 /// PDS write, that sequential distinct generations produce one write each, that the CAS primitive
-/// itself behaves correctly, and that a reset followed by re-advance works. Covers both the
-/// terminal (finalize-claim) path and the non-terminal (partial-write) path. The shared Redis
+/// itself behaves correctly, that a reset followed by re-advance works, and that a delayed partial
+/// write never starts on a saga about to expire. Covers both the terminal (finalize-claim) path and
+/// the non-terminal (partial-write) path. The shared Redis
 /// Testcontainer is required; tests are tagged Integration and Docker so the CI filter handles
 /// them consistently.
 /// </summary>
@@ -109,7 +110,7 @@ public class SagaWriteGenerationIntegrationTests {
                 return $"at://did:plc:test/com.bridgebeats.medialink/{rkey}";
             } );
 
-        string resultJson = """{"isrc":"USRC99999002","trackName":"Race Test","artistName":"Test","url":"https://spotify.com/t/1"}""";
+        string resultJson = """{"externalId":"USRC99999002","title":"Race Test","artist":"Test","url":"https://spotify.com/t/1"}""";
         LookupSagaState completeSaga = new( ) {
             SagaId = TestSagaId,
             LookupKey = TestLookupKey,
@@ -248,7 +249,7 @@ public class SagaWriteGenerationIntegrationTests {
             } );
 
         // One successful Spotify provider result — generation = Results.Count = 1
-        string resultJson = """{"isrc":"USRC99999002","trackName":"Race Test","artistName":"Test","url":"https://spotify.com/t/1"}""";
+        string resultJson = """{"externalId":"USRC99999002","title":"Race Test","artist":"Test","url":"https://spotify.com/t/1"}""";
         LookupSagaState partialSaga = new( ) {
             SagaId = TestSagaId,
             LookupKey = TestLookupKey,
@@ -355,7 +356,8 @@ public class SagaWriteGenerationIntegrationTests {
     /// <summary>
     /// Verifies that sequential advances through distinct generations 0→1→2 are each accepted by
     /// the strict-less-than CAS. Each new generation is strictly greater than the stored value, so
-    /// <c>TryAdvanceWriteGenerationAsync</c> returns <see langword="true"/> for both calls.
+    /// <c>TryAdvanceWriteGenerationAsync</c> returns <see cref="SagaWriteGuardOutcome.Acquired"/> for
+    /// both calls.
     /// </summary>
     [TestMethod]
     [Timeout( 30000, CooperativeCancellation = true )]
@@ -367,16 +369,16 @@ public class SagaWriteGenerationIntegrationTests {
         );
 
         // Generation 1: advance from 0 to 1 — must succeed
-        bool advancedToGen1 = await _sagaManager.TryAdvanceWriteGenerationAsync(
+        SagaWriteGuardOutcome advanceToGen1 = await _sagaManager.TryAdvanceWriteGenerationAsync(
             TestSagaId, 1, TestContext.CancellationToken
         );
-        Assert.IsTrue( advancedToGen1, "Advancing from 0 to generation 1 must succeed" );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, advanceToGen1, "Advancing from 0 to generation 1 must succeed" );
 
         // Generation 2: advance from 1 to 2 — must succeed
-        bool advancedToGen2 = await _sagaManager.TryAdvanceWriteGenerationAsync(
+        SagaWriteGuardOutcome advanceToGen2 = await _sagaManager.TryAdvanceWriteGenerationAsync(
             TestSagaId, 2, TestContext.CancellationToken
         );
-        Assert.IsTrue( advancedToGen2, "Advancing from 1 to generation 2 must succeed" );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, advanceToGen2, "Advancing from 1 to generation 2 must succeed" );
     }
 
     /// <summary>
@@ -394,28 +396,28 @@ public class SagaWriteGenerationIntegrationTests {
         );
 
         // Advance to generation 2 — must succeed (stored is 0)
-        bool advancedTo2 = await _sagaManager.TryAdvanceWriteGenerationAsync(
+        SagaWriteGuardOutcome advanceTo2 = await _sagaManager.TryAdvanceWriteGenerationAsync(
             TestSagaId, 2, TestContext.CancellationToken
         );
-        Assert.IsTrue( advancedTo2, "Initial advance to generation 2 must succeed" );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, advanceTo2, "Initial advance to generation 2 must succeed" );
 
         // Attempt to advance to 1 (below stored 2) — must fail
-        bool advancedTo1 = await _sagaManager.TryAdvanceWriteGenerationAsync(
+        SagaWriteGuardOutcome advanceTo1 = await _sagaManager.TryAdvanceWriteGenerationAsync(
             TestSagaId, 1, TestContext.CancellationToken
         );
-        Assert.IsFalse( advancedTo1, "Advancing to generation 1 when stored is 2 must fail (below stored)" );
+        Assert.AreEqual( SagaWriteGuardOutcome.Rejected, advanceTo1, "Advancing to generation 1 when stored is 2 must fail (below stored)" );
 
         // Attempt to advance to 2 again (equal to stored 2) — must fail
-        bool advancedTo2Again = await _sagaManager.TryAdvanceWriteGenerationAsync(
+        SagaWriteGuardOutcome advanceTo2Again = await _sagaManager.TryAdvanceWriteGenerationAsync(
             TestSagaId, 2, TestContext.CancellationToken
         );
-        Assert.IsFalse( advancedTo2Again, "Advancing to generation 2 when stored is 2 must fail (equal to stored)" );
+        Assert.AreEqual( SagaWriteGuardOutcome.Rejected, advanceTo2Again, "Advancing to generation 2 when stored is 2 must fail (equal to stored)" );
 
         // Advance to 3 (above stored 2) — must succeed
-        bool advancedTo3 = await _sagaManager.TryAdvanceWriteGenerationAsync(
+        SagaWriteGuardOutcome advanceTo3 = await _sagaManager.TryAdvanceWriteGenerationAsync(
             TestSagaId, 3, TestContext.CancellationToken
         );
-        Assert.IsTrue( advancedTo3, "Advancing to generation 3 when stored is 2 must succeed" );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, advanceTo3, "Advancing to generation 3 when stored is 2 must succeed" );
     }
 
     /// <summary>
@@ -433,19 +435,19 @@ public class SagaWriteGenerationIntegrationTests {
         );
 
         // Advance to generation 2 — must succeed
-        bool firstAdvance = await _sagaManager.TryAdvanceWriteGenerationAsync(
+        SagaWriteGuardOutcome firstAdvance = await _sagaManager.TryAdvanceWriteGenerationAsync(
             TestSagaId, 2, TestContext.CancellationToken
         );
-        Assert.IsTrue( firstAdvance, "First advance to generation 2 must succeed" );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, firstAdvance, "First advance to generation 2 must succeed" );
 
         // Simulate pre-durability failure: advancedTo=2, prior=1
         await _sagaManager.ResetWriteGenerationAsync( TestSagaId, 2, 1, TestContext.CancellationToken );
 
         // After the conditional reset, stored=1, so re-advancing to 2 must succeed
-        bool reAdvance = await _sagaManager.TryAdvanceWriteGenerationAsync(
+        SagaWriteGuardOutcome reAdvance = await _sagaManager.TryAdvanceWriteGenerationAsync(
             TestSagaId, 2, TestContext.CancellationToken
         );
-        Assert.IsTrue( reAdvance, "Re-advancing to generation 2 after reset to prior=1 must succeed" );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, reAdvance, "Re-advancing to generation 2 after reset to prior=1 must succeed" );
     }
 
     /// <summary>
@@ -464,16 +466,16 @@ public class SagaWriteGenerationIntegrationTests {
         );
 
         // Handler A advances to generation 2
-        bool handlerAAdvance = await _sagaManager.TryAdvanceWriteGenerationAsync(
+        SagaWriteGuardOutcome handlerAAdvance = await _sagaManager.TryAdvanceWriteGenerationAsync(
             TestSagaId, 2, TestContext.CancellationToken
         );
-        Assert.IsTrue( handlerAAdvance, "Handler A must advance to generation 2" );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, handlerAAdvance, "Handler A must advance to generation 2" );
 
         // Handler B advances further to generation 3 (overtakes handler A)
-        bool handlerBAdvance = await _sagaManager.TryAdvanceWriteGenerationAsync(
+        SagaWriteGuardOutcome handlerBAdvance = await _sagaManager.TryAdvanceWriteGenerationAsync(
             TestSagaId, 3, TestContext.CancellationToken
         );
-        Assert.IsTrue( handlerBAdvance, "Handler B must advance to generation 3" );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, handlerBAdvance, "Handler B must advance to generation 3" );
 
         // Handler A's PDS write failed; it attempts a conditional reset from 2 back to 1.
         // Because the stored generation is now 3 (not 2), the CAS condition fails and the
@@ -481,17 +483,92 @@ public class SagaWriteGenerationIntegrationTests {
         await _sagaManager.ResetWriteGenerationAsync( TestSagaId, 2, 1, TestContext.CancellationToken );
 
         // Verify by trying to advance to 3 again — must fail (stored is still 3, not 1)
-        bool reAdvanceTo3 = await _sagaManager.TryAdvanceWriteGenerationAsync(
+        SagaWriteGuardOutcome reAdvanceTo3 = await _sagaManager.TryAdvanceWriteGenerationAsync(
             TestSagaId, 3, TestContext.CancellationToken
         );
-        Assert.IsFalse( reAdvanceTo3,
+        Assert.AreEqual( SagaWriteGuardOutcome.Rejected, reAdvanceTo3,
             "Stored generation must still be 3 after the stale handler's conditional reset was refused" );
 
         // Verify by advancing to 4 — must succeed (stored is 3)
-        bool advanceTo4 = await _sagaManager.TryAdvanceWriteGenerationAsync(
+        SagaWriteGuardOutcome advanceTo4 = await _sagaManager.TryAdvanceWriteGenerationAsync(
             TestSagaId, 4, TestContext.CancellationToken
         );
-        Assert.IsTrue( advanceTo4,
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, advanceTo4,
             "Advancing to 4 from stored=3 must succeed, confirming the stale reset did not corrupt the generation" );
+    }
+
+    /// <summary>
+    /// Verifies end to end that a partial write triggered late, when its saga is about to expire, never
+    /// reaches the PDS and leaves the saga's TTL, write generation, and partial URI untouched. The same
+    /// saga is then given more time and written, which proves that only the remaining TTL blocked it.
+    /// </summary>
+    /// <returns>A task that completes when both attempts have been verified.</returns>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task DelayedPartialWrite_OnExpiringSaga_NeverStarts( ) {
+        // Arrange - a real saga with one successful provider, seconds away from expiring
+        const string RecordUri = "at://did:plc:test/com.bridgebeats.medialink/delayed-partial";
+        _ = await _sagaManager.GetOrCreateAsync(
+            TestSagaId, TestLookupKey, LookupRequestType.IsrcLookup, "USRC99999002",
+            QueuePriority.Interactive, TestContext.CancellationToken
+        );
+        await _sagaManager.UpdateProviderStateAsync( TestSagaId, new ProviderLookupState(
+            Provider: SupportedProviders.Spotify,
+            IsComplete: true,
+            IsSuccess: true,
+            ResultJson: """{"externalId":"USRC99999002","title":"Delayed Test","artist":"Test","url":"https://spotify.com/t/1"}""",
+            CompletedAt: DateTimeOffset.UtcNow,
+            ErrorMessage: null
+        ), TestContext.CancellationToken );
+        LookupSagaState saga = (await _sagaManager.GetAsync( TestSagaId, TestContext.CancellationToken ))!;
+
+        Mock<IATProtoStorageService> storageDouble = new( );
+        _ = storageDouble
+            .Setup( s => s.StoreMediaLinkResultAsync( It.IsAny<MediaLinkResult>( ), It.IsAny<CancellationToken>( ) ) )
+            .ReturnsAsync( RecordUri );
+        SagaCoordinatorBackgroundService service = new(
+            s_redis!,
+            _sagaManager,
+            storageDouble.Object,
+            Mock.Of<IMediaLinkCacheRepository>( ),
+            Mock.Of<IRequestDeduplicator>( ),
+            new SagaResultCombiner( Mock.Of<ILogger<SagaResultCombiner>>( ) ),
+            Mock.Of<IProviderQueueResolver<QueuedLookupRequest>>( ),
+            [SupportedProviders.Spotify],
+            Mock.Of<ILogger<SagaCoordinatorBackgroundService>>( ),
+            Mock.Of<IRefreshReviewStore>( )
+        );
+
+        IDatabase db = s_redis!.GetDatabase( );
+        string key = $"saga:{TestSagaId}";
+        TimeSpan expiringTtl = TimeSpan.FromSeconds( 10 );
+        _ = await db.KeyExpireAsync( key, expiringTtl );
+
+        // Act - the delayed partial write arrives
+        await service.InvokeWriteForTestAsync( saga, terminal: false, TestContext.CancellationToken );
+
+        // Assert - no write started, and the saga is still left to expire
+        storageDouble.Verify(
+            s => s.StoreMediaLinkResultAsync( It.IsAny<MediaLinkResult>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never,
+            "A partial write must not start on a saga that is about to expire"
+        );
+        TimeSpan? remainingTtl = await db.KeyTimeToLiveAsync( key );
+        Assert.IsNotNull( remainingTtl );
+        Assert.IsLessThanOrEqualTo( expiringTtl, remainingTtl.Value );
+        LookupSagaState skipped = (await _sagaManager.GetAsync( TestSagaId, TestContext.CancellationToken ))!;
+        Assert.AreEqual( 0, skipped.WriteGeneration );
+        Assert.IsNull( skipped.PartialResultUri );
+
+        // Assert - with enough time left, the same saga is written once
+        _ = await db.KeyExpireAsync( key, TimeSpan.FromMinutes( 2 ) );
+        await service.InvokeWriteForTestAsync( saga, terminal: false, TestContext.CancellationToken );
+        storageDouble.Verify(
+            s => s.StoreMediaLinkResultAsync( It.IsAny<MediaLinkResult>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Once
+        );
+        LookupSagaState written = (await _sagaManager.GetAsync( TestSagaId, TestContext.CancellationToken ))!;
+        Assert.AreEqual( 1, written.WriteGeneration );
+        Assert.AreEqual( RecordUri, written.PartialResultUri );
     }
 }

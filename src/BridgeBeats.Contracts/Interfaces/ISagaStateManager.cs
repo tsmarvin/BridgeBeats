@@ -177,15 +177,20 @@ public interface ISagaStateManager {
     /// <param name="expectedInstanceToken">The required saga instance token.</param>
     Task<bool> TryMarkSecondariesQueuedAsync( string sagaId, string expectedInstanceToken, CancellationToken cancellationToken = default );
 
-    /// <summary>Claims token-matched finalization once using a set-if-absent marker.</summary>
+    /// <summary>
+    /// Claims token-matched finalization once using a set-if-absent marker. The claim is refused when
+    /// the saga is about to expire, and never refreshes its TTL.
+    /// </summary>
     /// <param name="sagaId">The saga id to claim finalization for.</param>
     /// <param name="cancellationToken">Token used to cancel the operation.</param>
     /// <returns>
-    /// A task whose result is <see langword="true"/> when this caller acquired the claim (and must
-    /// finalize), or <see langword="false"/> when another caller already holds it.
+    /// A task whose result is <see cref="SagaWriteGuardOutcome.Acquired"/> when this caller acquired
+    /// the claim (and must finalize), <see cref="SagaWriteGuardOutcome.SkippedExpiring"/> when the
+    /// claim was free but the saga is about to expire, or <see cref="SagaWriteGuardOutcome.Rejected"/>
+    /// when another caller already holds the claim or the saga instance is gone.
     /// </returns>
     /// <param name="expectedInstanceToken">The required saga instance token.</param>
-    Task<bool> TryClaimFinalizeAsync( string sagaId, string expectedInstanceToken, CancellationToken cancellationToken = default );
+    Task<SagaWriteGuardOutcome> TryClaimFinalizeAsync( string sagaId, string expectedInstanceToken, CancellationToken cancellationToken = default );
 
     /// <summary>Releases a token-matched finalize claim after a pre-durability failure.</summary>
     /// <param name="sagaId">The saga id whose finalize claim should be released.</param>
@@ -194,17 +199,23 @@ public interface ISagaStateManager {
     /// <returns><see langword="true"/> when the claim was released; otherwise <see langword="false"/>.</returns>
     Task<bool> TryReleaseFinalizeClaimAsync( string sagaId, string expectedInstanceToken, CancellationToken cancellationToken = default );
 
-    /// <summary>Advances a token-matched saga's write generation using compare-and-set semantics.</summary>
+    /// <summary>
+    /// Advances a token-matched saga's write generation using compare-and-set semantics. The advance is
+    /// refused when the saga is about to expire, and never refreshes its TTL.
+    /// </summary>
     /// <param name="sagaId">The saga id to advance.</param>
     /// <param name="generation">The generation to advance to; typically the number of provider results in the combined result.</param>
     /// <param name="cancellationToken">Token used to cancel the operation.</param>
     /// <returns>
-    /// A task whose result is <see langword="true"/> when this caller advanced the generation (and
-    /// must perform the PDS write), or <see langword="false"/> when the stored generation was
-    /// already at or above <paramref name="generation"/> and the write should be skipped.
+    /// A task whose result is <see cref="SagaWriteGuardOutcome.Acquired"/> when this caller advanced
+    /// the generation (and must perform the PDS write),
+    /// <see cref="SagaWriteGuardOutcome.SkippedExpiring"/> when the generation could have advanced but
+    /// the saga is about to expire, or <see cref="SagaWriteGuardOutcome.Rejected"/> when the stored
+    /// generation was already at or above <paramref name="generation"/> or the saga instance is gone.
+    /// The write must be skipped for anything but <see cref="SagaWriteGuardOutcome.Acquired"/>.
     /// </returns>
     /// <param name="expectedInstanceToken">The required saga instance token.</param>
-    Task<bool> TryAdvanceWriteGenerationAsync( string sagaId, int generation, string expectedInstanceToken, CancellationToken cancellationToken = default );
+    Task<SagaWriteGuardOutcome> TryAdvanceWriteGenerationAsync( string sagaId, int generation, string expectedInstanceToken, CancellationToken cancellationToken = default );
 
     /// <summary>
     /// Resets a token-matched saga's write generation after a pre-durability failure, but only when

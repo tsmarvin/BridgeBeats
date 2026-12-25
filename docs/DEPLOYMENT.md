@@ -106,7 +106,7 @@ Docker Compose deployment includes:
 The Docker Compose stack defines four services (see `containers/docker-compose.yml`):
 
 1. **bridgebeats** - The .NET application container. Its entrypoint launches the Aspire AppHost orchestrator, which runs the Web app (port 10000) and the in-process worker services (provider workers, Discord, saga coordinator) together. Depends on `redis` being healthy.
-2. **redis** (`redis:8-alpine`, container `bridgebeats-redis`) - Backs the media-link cache, the request queue (Redis Streams), the rate-limit tracker, and saga state. Runs with `appendonly yes`; password-protected when `redis_password.txt` is present.
+2. **redis** (`redis:8-alpine`, container `bridgebeats-redis`) - Backs the media-link cache, the request queue (Redis Streams), the rate-limit tracker, and saga state. Runs with AOF persistence (`appendonly yes`) with an RDB preamble enabled (`aof-use-rdb-preamble yes`), standalone RDB snapshots disabled (`save ""`), fsync deferred during background AOF rewrites (`no-appendfsync-on-rewrite yes`), and automatic truncated/corrupt-tail recovery configured (`aof-load-truncated yes`, `aof-load-corrupt-tail-max-size 1048576`). These settings favor restart availability over strict tail durability: `aof-load-corrupt-tail-max-size 1048576` bounds corrupt-tail auto-truncation to 1 MiB on disk-full or crash recovery, while `no-appendfsync-on-rewrite yes` can drop unfsynced writes issued during an active AOF rewrite on an unclean crash (cached lookup pointers rebuild from the PDS, whereas in-flight queue and saga state is ephemeral). Password-protected when `redis_password.txt` is present.
 3. **bridgebeats-pds** (`ghcr.io/bluesky-social/pds:latest`) - The ATProto Personal Data Server used to store lookup results.
 4. **bridgebeats-caddy** (`tsmarvin/caddy-cloudflare`) - Reverse proxy terminating HTTPS on ports 80/443. See [Caddy + Cloudflare Guide](CADDY_CLOUDFLARE.md).
 
@@ -246,7 +246,7 @@ Key paths:
 - `./data/app/bridgebeats.db` — SQLite Identity store (users, API keys, encrypted Bluesky OAuth credentials and login state)
 - `./data/dp-keys/` — Data Protection key ring (losing these forces a session re-auth for all users)
 - `./data/pds/` — PDS repo SQLite databases, DID/key material, and blob store
-- `./data/redis/` — Redis AOF/RDB persistence (cache, queue, rate-limit, saga state)
+- `./data/redis/` — Redis AOF persistence (cache, queue, rate-limit, saga state). After upgrading from an older deployment that had standalone RDB snapshots enabled, any leftover `./data/redis/dump.rdb` file can be deleted once Redis is running cleanly on AOF.
 
 A concrete backup recipe (run from the deployment directory):
 

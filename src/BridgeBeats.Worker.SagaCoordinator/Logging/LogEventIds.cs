@@ -175,6 +175,12 @@ public static class LogEventIds {
     /// <summary>Persisting a terminal zero-result saga for refresh review failed; terminal cleanup continues.</summary>
     public const int RefreshReviewPersistenceFailed = 5056;
 
+    /// <summary>The saga was about to expire, so finalization was skipped to keep its write from racing a replacement saga.</summary>
+    public const int FinalizationSkippedExpiring = 5057;
+
+    /// <summary>The saga was about to expire, so its partial write was skipped to keep it from racing a replacement saga.</summary>
+    public const int PartialWriteSkippedExpiring = 5058;
+
     #region Program Startup (5100-5124)
 
     /// <summary>The set of providers enabled for secondary lookups, logged once at startup after the logging pipeline is live.</summary>

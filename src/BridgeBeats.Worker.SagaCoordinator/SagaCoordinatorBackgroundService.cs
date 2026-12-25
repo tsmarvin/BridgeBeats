@@ -1,10 +1,12 @@
 using System.Text.Json;
+using BridgeBeats.Contracts.Constants;
 using BridgeBeats.Contracts.DTOs;
 using BridgeBeats.Contracts.Enums;
 using BridgeBeats.Contracts.Interfaces;
 using BridgeBeats.Contracts.Records;
 using BridgeBeats.Core.Domain.Services.Queue;
 using BridgeBeats.Core.Infrastructure.Queue;
+using BridgeBeats.Core.Infrastructure.Storage;
 using BridgeBeats.Worker.SagaCoordinator.Logging;
 using StackExchange.Redis;
 
@@ -27,8 +29,13 @@ namespace BridgeBeats.Worker.SagaCoordinator;
 /// saga complete. Each event is handled on a fire-and-forget <see cref="System.Threading.Tasks.Task"/>.
 /// </description></item>
 /// <item><description>
-/// The <c>complete:*</c> pattern channel, a per-lookup wakeup whose suffix yields the lookup key and,
-/// via <see cref="Contracts.Interfaces.ISagaStateManager.GenerateSagaId(string)"/>, the saga id.
+/// The <c>complete:*</c> pattern channel, whose suffix yields the lookup key and, via
+/// <see cref="Contracts.Interfaces.ISagaStateManager.GenerateSagaId(string)"/>, the saga id. Only the
+/// <see cref="LookupConstants.RateLimitedSentinel"/> payload, published by a provider worker when a
+/// pending leg is rate-limited, is acted on. Every other payload is ignored, because
+/// <see cref="Contracts.Interfaces.IRequestDeduplicator.ReleaseAsync"/> publishes on the same channel
+/// (a record AT-URI on success, an empty string on failure) and this service calls it: acting on
+/// those messages would make each failed write immediately trigger the next one.
 /// </description></item>
 /// <item><description>
 /// A 30-second polling sweep that asks the saga state manager for completed-but-unfinalized sagas
@@ -38,7 +45,7 @@ namespace BridgeBeats.Worker.SagaCoordinator;
 /// </description></item>
 /// </list>
 /// <para>
-/// When the first provider returns an external id (an ISRC for tracks or a UPC for albums), the
+/// When a provider returns a usable external id (an ISRC for tracks or a UPC for albums), the
 /// coordinator fans out secondary lookups to the other enabled providers so the final card spans
 /// every provider. It first consults the ISRC/UPC cache and materializes any cached provider
 /// results straight into the saga; only the still-missing providers are queued. Interactive sagas
@@ -97,6 +104,10 @@ public sealed partial class SagaCoordinatorBackgroundService(
     private static readonly TimeSpan s_minimumSagaAge = TimeSpan.FromSeconds( 15 );
     private const int PollingBatchLimit = 100;
 
+    /// <summary>Error logged when no record key can be derived from a saga's combined result.</summary>
+    private const string NoRecordKeyMessage =
+        "Cannot generate record key: combined provider results have no usable external id, title, or artist.";
+
     /// <summary>
     /// Serializer options used when writing a cached provider result into per-provider saga state.
     /// Camel-cased and unindented so the stored JSON matches the rest of the saga payload. Must match
@@ -154,10 +165,18 @@ public sealed partial class SagaCoordinatorBackgroundService(
 
         LogSubscribedToChannel( _logger, SagaCompletedChannel );
 
-        // Subscribe to lookup complete events for partial results
+        // Subscribe to per-lookup rate-limit signals for partial results
         await subscriber.SubscribeAsync(
             RedisChannel.Pattern( LookupCompleteChannelPattern ),
-            async ( channel, _ ) => {
+            async ( channel, message ) => {
+                // This service publishes on complete:* itself, through the deduplicator release:
+                // "" after a failed write, an AT-URI after a successful one. Only the workers'
+                // rate-limited sentinel is a trigger; reacting to our own releases would turn a
+                // failing write into a tight loop. Failed writes are retried by the polling sweep.
+                if (message != LookupConstants.RateLimitedSentinel) {
+                    return;
+                }
+
                 // Extract lookup key from channel (format: complete:{lookupKey})
                 string channelStr = channel.ToString( );
                 LogReceivedLookupCompletionEvent( _logger, channelStr );
@@ -262,7 +281,7 @@ public sealed partial class SagaCoordinatorBackgroundService(
     }
 
     /// <summary>
-    /// Handles a per-lookup completion event for a single saga. If the saga is now complete it follows
+    /// Handles a per-lookup rate-limit signal for a single saga. If the saga is now complete it follows
     /// the same combine/secondary-fan-out/finalize path as a saga-level event; if it is still only
     /// partial and no partial result has been written yet, it writes one so waiters get an interim
     /// answer.
@@ -410,16 +429,33 @@ public sealed partial class SagaCoordinatorBackgroundService(
     /// already at or above the requested generation) the method returns immediately with no write.
     /// </para>
     /// <para>
+    /// Both guards also refuse a saga that is about to expire
+    /// (<see cref="SagaWriteGuardOutcome.SkippedExpiring"/>), because its PDS write could race a
+    /// replacement saga. That refusal is logged and counted separately from a lost claim: no other
+    /// handler is doing the write, and the result stays unwritten unless a provider update renews the
+    /// saga's TTL first.
+    /// </para>
+    /// <para>
     /// On the terminal path, the saga finalize-claim operation provides the
     /// exactly-once guarantee for post-write bookkeeping (URI recording, partial-flag clear, dedup
     /// release). On the non-terminal path the write-generation CAS alone prevents double writes and
     /// no finalize claim is used.
     /// </para>
     /// <para>
-    /// On a pre-durability PDS write failure, the write generation is reset to its prior value so
-    /// the next trigger can re-advance and re-write. After the durability line the generation is
-    /// retained and the finalize claim (terminal path) is not released, preventing re-entrant writes
-    /// against an already-recorded URI.
+    /// A transient pre-durability PDS write failure is left retryable: the terminal path releases the
+    /// finalize claim and dedup lock so the polling sweep can try again, and the non-terminal path
+    /// resets the write generation to its prior value so the next trigger can re-advance and re-write.
+    /// After the durability line the generation is retained and the finalize claim (terminal path) is
+    /// not released, preventing re-entrant writes against an already-recorded URI.
+    /// </para>
+    /// <para>
+    /// A combined result with no usable external id, title, or artist is deterministic instead: no
+    /// record key can be derived from it, so repeating the write cannot succeed. Both paths check for
+    /// this with <see cref="RecordKeyGenerator.TryGenerateRkey"/> before calling the PDS, rather than
+    /// inferring it from an exception type that an unrelated fault could also throw. The terminal path
+    /// discards the saga through <see cref="CleanupTerminalUnusableSagaAsync"/>. The non-terminal path
+    /// keeps the advanced generation, which blocks a retry at the same provider count while still
+    /// allowing a write once another provider succeeds.
     /// </para>
     /// </remarks>
     /// <param name="saga">The saga to write a result for.</param>
@@ -463,55 +499,30 @@ public sealed partial class SagaCoordinatorBackgroundService(
         if (terminal) {
             // Every terminal path, including the no-result review path, is fenced by the
             // instance-scoped finalize claim before it can mutate review, deduplication, or saga state.
-            bool claimed = await _sagaManager.TryClaimFinalizeAsync( saga.SagaId, instanceToken, ct );
-            if (!claimed) {
+            SagaWriteGuardOutcome claim = await _sagaManager.TryClaimFinalizeAsync( saga.SagaId, instanceToken, ct );
+            if (claim == SagaWriteGuardOutcome.SkippedExpiring) {
+                LogFinalizationSkippedExpiring( _logger, saga.SagaId );
+                QueueMetrics.RecordSagaLifecycleOutcome( "finalize_skipped_expiring" );
+                return;
+            }
+            if (claim != SagaWriteGuardOutcome.Acquired) {
                 LogFinalizationClaimLost( _logger, saga.SagaId );
                 QueueMetrics.RecordSagaLifecycleOutcome( "finalize_claim_lost" );
                 return;
             }
-
         }
 
         MediaLinkResult? finalResult = _resultCombiner.CombineResults( saga, allowIncomplete: !terminal );
 
         if (finalResult is null) {
             if (terminal) {
-                // Preserve stale-refresh context for operator review before discarding the saga.
-                // The store is idempotent, so the polling backstop can safely retry this sequence.
                 LogNoSuccessfulResults( _logger, saga.SagaId );
-                try {
-                    IReadOnlyList<RefreshReviewEntry> pending = [.. (await _refreshReviewStore.GetPendingForSagaAsync( saga.SagaId, ct ) ?? [])
-                        .Where( entry => entry.InstanceToken == instanceToken )];
-                    foreach (RefreshReviewEntry entry in pending) {
-                        await _refreshReviewStore.MarkUnresolvedAsync(
-                            entry,
-                            "All provider refresh legs completed without a result.",
-                            ct );
-                    }
-                } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
-                    _ = await _sagaManager.TryReleaseFinalizeClaimAsync(
-                        saga.SagaId, instanceToken, CancellationToken.None );
-                    throw;
-                } catch (Exception reviewEx) {
-                    // Review persistence is operational bookkeeping. A Redis outage must not
-                    // strand a terminal saga or leave its deduplication waiters blocked.
-                    LogRefreshReviewPersistenceFailed( _logger, reviewEx, saga.SagaId );
-                }
-                try {
-                    await _deduplicator.ReleaseAsync( saga.LookupKey, null, ct );
-                } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
-                    _ = await _sagaManager.TryReleaseFinalizeClaimAsync(
-                        saga.SagaId, instanceToken, CancellationToken.None );
-                    throw;
-                } catch (Exception releaseEx) {
-                    LogFailedToWriteFinal( _logger, releaseEx, saga.SagaId );
-                    QueueMetrics.RecordSagaLifecycleOutcome( "dedup_release_failed" );
-                    _ = await _sagaManager.TryReleaseFinalizeClaimAsync(
-                        saga.SagaId, instanceToken, CancellationToken.None );
-                    return;
-                }
-                _ = await _sagaManager.TryDeleteAsync( saga.SagaId, instanceToken, ct );
-                QueueMetrics.RecordSagaLifecycleOutcome( "terminal_zero_result" );
+                await CleanupTerminalUnusableSagaAsync(
+                    saga,
+                    instanceToken,
+                    "All provider refresh legs completed without a result.",
+                    "terminal_zero_result",
+                    ct );
             } else {
                 // No successful results yet on the non-terminal path: nothing to write.
                 // More providers are still outstanding; wait for the next trigger.
@@ -521,6 +532,19 @@ public sealed partial class SagaCoordinatorBackgroundService(
         }
 
         if (terminal) {
+            if (!RecordKeyGenerator.TryGenerateRkey( finalResult, out _ )) {
+                // Handing the claim back would make the polling sweep repeat the same failure on
+                // every cycle. Discard the saga the same way as a terminal saga with no result.
+                LogFailedToWriteFinal( _logger, new InvalidOperationException( NoRecordKeyMessage ), saga.SagaId );
+                await CleanupTerminalUnusableSagaAsync(
+                    saga,
+                    instanceToken,
+                    "The combined provider result has no usable external id, title, or artist.",
+                    "terminal_unpersistable_result",
+                    ct );
+                return;
+            }
+
             // Terminal path: gated above by the finalize claim only. The generation CAS is not
             // used here because the generation counts successful providers, and a saga that
             // completes via the last leg failing has the same generation it had when the
@@ -595,7 +619,7 @@ public sealed partial class SagaCoordinatorBackgroundService(
                 // issue a second PDS write against an already-recorded URI. The dedup lock is
                 // not released here in either case.
                 if (!pdsWritten) {
-                    _ = await _sagaManager.TryReleaseFinalizeClaimAsync( saga.SagaId, instanceToken, CancellationToken.None );
+                    await ReleaseFinalizeClaimBestEffortAsync( saga.SagaId, instanceToken );
                 } else if (durableRecordUri is not null) {
                     _ = await RecoverDurableResultAsync(
                         saga, durableRecordUri, uriRecorded, CancellationToken.None );
@@ -606,9 +630,10 @@ public sealed partial class SagaCoordinatorBackgroundService(
 
                 // Only release the claim before the durability line. After the URI is recorded,
                 // retaining the claim prevents a re-entrant PDS write; releasing the dedup lock
-                // with null would hand waiters an empty result for a saga that succeeded.
+                // with null would hand waiters an empty result for a saga that succeeded. The claim
+                // release is best-effort so its failure cannot leave the waiters blocked.
                 if (!pdsWritten) {
-                    _ = await _sagaManager.TryReleaseFinalizeClaimAsync( saga.SagaId, instanceToken, ct );
+                    await ReleaseFinalizeClaimBestEffortAsync( saga.SagaId, instanceToken );
                     await _deduplicator.ReleaseAsync( saga.LookupKey, null, ct );
                 } else if (durableRecordUri is not null) {
                     _ = await RecoverDurableResultAsync(
@@ -621,8 +646,21 @@ public sealed partial class SagaCoordinatorBackgroundService(
             // observed, which is ≤ the number of providers N.
             int generation = finalResult.Results.Count;
 
-            bool advanced = await _sagaManager.TryAdvanceWriteGenerationAsync( saga.SagaId, generation, instanceToken, ct );
-            if (!advanced) {
+            SagaWriteGuardOutcome advance = await _sagaManager.TryAdvanceWriteGenerationAsync( saga.SagaId, generation, instanceToken, ct );
+            if (advance == SagaWriteGuardOutcome.SkippedExpiring) {
+                LogPartialWriteSkippedExpiring( _logger, saga.SagaId, generation );
+                QueueMetrics.RecordSagaLifecycleOutcome( "partial_skipped_expiring" );
+                return;
+            }
+            if (advance != SagaWriteGuardOutcome.Acquired) {
+                return;
+            }
+
+            if (!RecordKeyGenerator.TryGenerateRkey( finalResult, out _ )) {
+                // Keep the advanced generation so the same provider count is not retried. Another
+                // provider succeeding yields a higher generation and can still write, and the
+                // terminal path discards the saga if none supplies a usable identity.
+                LogFailedToWritePartial( _logger, new InvalidOperationException( NoRecordKeyMessage ), saga.SagaId );
                 return;
             }
 
@@ -671,6 +709,94 @@ public sealed partial class SagaCoordinatorBackgroundService(
                     _ = await _sagaManager.TryResetWriteGenerationAsync( saga.SagaId, generation, generation - 1, instanceToken, ct );
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// Discards a terminal saga that has no storable result: marks its pending refresh-review entries
+    /// unresolved, releases the dedup lock with <see langword="null"/>, deletes the saga, and records
+    /// the lifecycle outcome. The caller must already hold the finalize claim.
+    /// </summary>
+    /// <remarks>
+    /// The finalize claim is not handed back on the normal path, because the saga is deleted with it.
+    /// It is released only when cleanup itself is interrupted (cancellation, a failed dedup release,
+    /// or a failed deletion), so the polling sweep can repeat this idempotent sequence.
+    /// </remarks>
+    /// <param name="saga">The terminal saga to discard.</param>
+    /// <param name="instanceToken">The saga instance fence held by the caller.</param>
+    /// <param name="reviewReason">The failure reason stored on unresolved refresh-review entries.</param>
+    /// <param name="lifecycleOutcome">The lifecycle metric outcome recorded after deletion.</param>
+    /// <param name="ct">A token that cancels the operation.</param>
+    /// <returns>A task that completes when the saga has been discarded or its claim handed back.</returns>
+    /// <exception cref="OperationCanceledException">Propagated when <paramref name="ct"/> is cancelled.</exception>
+    private async Task CleanupTerminalUnusableSagaAsync(
+        LookupSagaState saga,
+        string instanceToken,
+        string reviewReason,
+        string lifecycleOutcome,
+        CancellationToken ct
+    ) {
+        // Preserve stale-refresh context for operator review before discarding the saga.
+        // The store is idempotent, so the polling backstop can safely retry this sequence.
+        try {
+            IReadOnlyList<RefreshReviewEntry> pending = [.. (await _refreshReviewStore.GetPendingForSagaAsync( saga.SagaId, ct ) ?? [])
+                .Where( entry => entry.InstanceToken == instanceToken )];
+            foreach (RefreshReviewEntry entry in pending) {
+                await _refreshReviewStore.MarkUnresolvedAsync( entry, reviewReason, ct );
+            }
+        } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
+            await ReleaseFinalizeClaimBestEffortAsync( saga.SagaId, instanceToken );
+            throw;
+        } catch (Exception reviewEx) {
+            // Review persistence is operational bookkeeping. A Redis outage must not
+            // strand a terminal saga or leave its deduplication waiters blocked.
+            LogRefreshReviewPersistenceFailed( _logger, reviewEx, saga.SagaId );
+        }
+
+        try {
+            await _deduplicator.ReleaseAsync( saga.LookupKey, null, ct );
+        } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
+            await ReleaseFinalizeClaimBestEffortAsync( saga.SagaId, instanceToken );
+            throw;
+        } catch (Exception releaseEx) {
+            LogFailedToWriteFinal( _logger, releaseEx, saga.SagaId );
+            QueueMetrics.RecordSagaLifecycleOutcome( "dedup_release_failed" );
+            await ReleaseFinalizeClaimBestEffortAsync( saga.SagaId, instanceToken );
+            return;
+        }
+
+        try {
+            _ = await _sagaManager.TryDeleteAsync( saga.SagaId, instanceToken, ct );
+        } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
+            await ReleaseFinalizeClaimBestEffortAsync( saga.SagaId, instanceToken );
+            throw;
+        } catch (Exception deleteEx) {
+            // Without the claim handed back, the undeleted saga would sit in the pending index with
+            // its claim held, and the sweep could never repeat the cleanup.
+            LogFailedToWriteFinal( _logger, deleteEx, saga.SagaId );
+            QueueMetrics.RecordSagaLifecycleOutcome( "terminal_delete_failed" );
+            await ReleaseFinalizeClaimBestEffortAsync( saga.SagaId, instanceToken );
+            return;
+        }
+
+        QueueMetrics.RecordSagaLifecycleOutcome( lifecycleOutcome );
+    }
+
+    /// <summary>
+    /// Hands the finalize claim back after a failed or interrupted finalization or cleanup so the
+    /// polling sweep can retry it. A failure to release is logged rather than thrown, so it never
+    /// replaces the original cancellation or error or skips the caller's remaining steps; the claim
+    /// then lasts until the saga's TTL expires.
+    /// </summary>
+    /// <param name="sagaId">The saga whose claim should be released.</param>
+    /// <param name="instanceToken">The saga instance fence held by the caller.</param>
+    /// <returns>A task that completes when the release has been attempted.</returns>
+    private async Task ReleaseFinalizeClaimBestEffortAsync( string sagaId, string instanceToken ) {
+        try {
+            // Never tied to the caller's token: the release must still run during cancellation.
+            _ = await _sagaManager.TryReleaseFinalizeClaimAsync( sagaId, instanceToken, CancellationToken.None );
+        } catch (Exception claimEx) {
+            LogFailedToWriteFinal( _logger, claimEx, sagaId );
         }
     }
 
@@ -799,16 +925,19 @@ public sealed partial class SagaCoordinatorBackgroundService(
     }
 
     /// <summary>
-    /// Decides whether to fan out secondary provider lookups and, if so, queues them. When the first
-    /// provider returned an external id (ISRC for tracks, UPC for albums), the coordinator wants the
-    /// other enabled providers too. It checks the ISRC/UPC cache first and materializes any cached
-    /// provider results straight into the saga to avoid re-querying; only the providers that are still
-    /// missing are queued as secondary <see cref="QueuedLookupRequest"/>s. A single-winner marker
+    /// Decides whether to fan out secondary provider lookups and, if so, queues them. When any
+    /// provider returned a usable external id (ISRC for tracks, UPC for albums), the coordinator wants
+    /// the other enabled providers too. The first id that survives
+    /// <see cref="RecordKeyGenerator.TrySanitizeExternalId"/> is used, in its sanitized form, so a
+    /// malformed id from one provider neither reaches the others nor hides a usable one. It checks the
+    /// ISRC/UPC cache first and materializes any cached provider results straight into the saga to
+    /// avoid re-querying; only the providers that are still missing are queued as secondary
+    /// <see cref="QueuedLookupRequest"/>s. A single-winner marker
     /// (<see cref="Contracts.Interfaces.ISagaStateManager.TryMarkSecondariesQueuedAsync(string, string, CancellationToken)"/>)
     /// guards against duplicate fan-out by concurrent handlers. ISRC/UPC-origin sagas are skipped
     /// because they are already keyed by the canonical id.
     /// </summary>
-    /// <param name="result">The combined result whose first provider supplies the external id.</param>
+    /// <param name="result">The combined result whose first usable external id drives the fan-out.</param>
     /// <param name="originalSaga">The saga being processed; its provider states may be extended in place.</param>
     /// <param name="ct">A token that cancels the operation.</param>
     /// <returns>
@@ -830,16 +959,25 @@ public sealed partial class SagaCoordinatorBackgroundService(
             return false;
         }
 
-        // Get the first result to extract external ID
-        MusicLookupResult? firstResult = result.Results.Values.FirstOrDefault();
-        if (firstResult is null || string.IsNullOrWhiteSpace( firstResult.ExternalId )) {
+        // Find the first provider result whose external ID is usable
+        MusicLookupResult? sourceResult = null;
+        SupportedProviders initialProvider = default;
+        string externalId = string.Empty;
+        foreach ((SupportedProviders candidateProvider, MusicLookupResult lookupResult) in result.Results) {
+            if (RecordKeyGenerator.TrySanitizeExternalId( lookupResult.ExternalId, out string sanitizedExternalId )) {
+                sourceResult = lookupResult;
+                initialProvider = candidateProvider;
+                externalId = sanitizedExternalId;
+                break;
+            }
+        }
+
+        if (sourceResult is null) {
             LogNoExternalId( _logger, originalSaga.SagaId );
             return false;
         }
 
-        string externalId = firstResult.ExternalId;
-        bool isAlbum = firstResult.IsAlbum ?? false;
-        SupportedProviders initialProvider = result.Results.Keys.First();
+        bool isAlbum = sourceResult.IsAlbum ?? false;
 
         // Determine which providers still need lookups (not the initial provider)
         List<SupportedProviders> otherProviders = [.. _enabledProviders.Where(p => p != initialProvider && !result.Results.ContainsKey(p))];
@@ -941,8 +1079,8 @@ public sealed partial class SagaCoordinatorBackgroundService(
         }
 
         // Atomically claim the right to enqueue secondaries - the only non-idempotent step.
-        // The worker publishes both saga:completed and complete:{key}, so both handlers can
-        // race through here and would otherwise enqueue every secondary twice. The loser
+        // Repeated saga:completed events, the rate-limited complete:{key} signal, and the
+        // polling sweep can overlap here and would otherwise enqueue every secondary twice. The loser
         // still reports "secondaries pending" so its caller defers finalization.
         bool markerAcquired = await _sagaManager.TryMarkSecondariesQueuedAsync( originalSaga.SagaId, instanceToken, ct );
         if (!markerAcquired) {
@@ -973,8 +1111,8 @@ public sealed partial class SagaCoordinatorBackgroundService(
                     SagaId = originalSaga.SagaId,  // Use original saga ID!
                     SagaInstanceToken = instanceToken,
                     IsAlbum = isAlbum,
-                    Title = firstResult.Title,
-                    Artist = firstResult.Artist,
+                    Title = sourceResult.Title,
+                    Artist = sourceResult.Artist,
                     OriginPriority = originalSaga.OriginPriority
                 };
 
@@ -1362,6 +1500,25 @@ public sealed partial class SagaCoordinatorBackgroundService(
         Level = LogLevel.Debug,
         Message = "Finalize claim for saga {SagaId} already held by another handler; skipping" )]
     private static partial void LogFinalizationClaimLost( ILogger logger, string sagaId );
+
+    /// <summary>Logs that a final result was not written because its saga is about to expire.</summary>
+    /// <param name="logger">The logger to write to.</param>
+    /// <param name="sagaId">The expiring saga whose finalization was skipped.</param>
+    [LoggerMessage(
+        EventId = LogEventIds.FinalizationSkippedExpiring,
+        Level = LogLevel.Warning,
+        Message = "Saga {SagaId} is about to expire; skipping finalization so its write cannot race a replacement saga" )]
+    private static partial void LogFinalizationSkippedExpiring( ILogger logger, string sagaId );
+
+    /// <summary>Logs that a partial result was not written because its saga is about to expire.</summary>
+    /// <param name="logger">The logger to write to.</param>
+    /// <param name="sagaId">The expiring saga whose partial write was skipped.</param>
+    /// <param name="generation">The write generation that was not advanced to.</param>
+    [LoggerMessage(
+        EventId = LogEventIds.PartialWriteSkippedExpiring,
+        Level = LogLevel.Information,
+        Message = "Saga {SagaId} is about to expire; skipping its partial write at generation {Generation} so it cannot race a replacement saga" )]
+    private static partial void LogPartialWriteSkippedExpiring( ILogger logger, string sagaId, int generation );
 
     /// <summary>Logs that the final result was written to the ATProto PDS.</summary>
     /// <param name="logger">The logger to write to.</param>

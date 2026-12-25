@@ -600,8 +600,8 @@ public sealed partial class SpotifyBulkProcessorService : BackgroundService {
     /// Ensures the saga exists, initializes the Spotify provider state, writes the provider result
     /// (success when <paramref name="result"/> is non-null, otherwise an unsuccessful leg with no
     /// provider error message), then
-    /// publishes saga-level and per-lookup completion before acknowledging. On error the message is
-    /// requeued.
+    /// publishes the saga id as a progress hint for the coordinator before acknowledging. On error the
+    /// message is requeued.
     /// </remarks>
     private async Task ProcessBulkResultAsync(
         QueuedMessage<QueuedLookupRequest> message,
@@ -998,8 +998,9 @@ public sealed partial class SpotifyBulkProcessorService : BackgroundService {
     /// <remarks>
     /// When <see cref="SpotifyBatchQueueHelper.RequeueAsync"/> returns
     /// <see cref="RequeueOutcome.CapReached"/>, the Spotify provider state is written as a failure and
-    /// saga-level and per-lookup completion are published so the lookup does not hang. Other outcomes
-    /// require no further action here.
+    /// the saga id is published on <c>saga:completed</c> through <see cref="PublishSagaProgressAsync"/>
+    /// so the coordinator can finalize the saga and the lookup does not hang. Other outcomes require no
+    /// further action here.
     /// </remarks>
     private async Task RequeueSingleAsync(
         QueuedMessage<QueuedLookupRequest> message,
@@ -1216,35 +1217,6 @@ public sealed partial class SpotifyBulkProcessorService : BackgroundService {
         } catch (Exception ex) {
             LogSagaCompletionCheckError( _logger, ex, sagaId );
             return null;
-        }
-    }
-
-    /// <summary>
-    /// Publishes a per-lookup completion event so synchronous waiters on the lookup are woken.
-    /// </summary>
-    /// <param name="sagaId">The saga whose lookup completion is published.</param>
-    /// <param name="expectedInstanceToken">The saga instance fence.</param>
-    /// <param name="ct">Token used to cancel the saga read.</param>
-    /// <returns>A task that completes once the event is published.</returns>
-    /// <remarks>
-    /// Publishes the saga's partial or final result uri (or an empty string when neither is set) on
-    /// the <c>complete:{lookupKey}</c> channel. Nothing is published when the saga is missing; errors
-    /// are logged and swallowed.
-    /// </remarks>
-    private async Task PublishLookupCompletionAsync( string sagaId, string expectedInstanceToken, CancellationToken ct ) {
-        try {
-            LookupSagaState? saga = await _sagaManager.GetAsync( sagaId, ct );
-
-            if (saga is null || saga.InstanceToken != expectedInstanceToken) {
-                return;
-            }
-
-            string resultUri = saga.PartialResultUri ?? saga.FinalResultUri ?? string.Empty;
-            string channel = $"{LookupCompleteChannelPrefix}{saga.LookupKey}";
-            ISubscriber subscriber = _redis.GetSubscriber( );
-            _ = await subscriber.PublishAsync( RedisChannel.Literal( channel ), resultUri );
-        } catch (Exception ex) {
-            LogPublishCompletionError( _logger, ex, sagaId );
         }
     }
 
@@ -1493,16 +1465,6 @@ public sealed partial class SpotifyBulkProcessorService : BackgroundService {
         Level = LogLevel.Error,
         Message = "Failed to check/publish saga completion for {SagaId}" )]
     private static partial void LogSagaCompletionCheckError( ILogger logger, Exception ex, string sagaId );
-
-    /// <summary>Logs a failure to publish a per-lookup completion event.</summary>
-    /// <param name="logger">The logger to write to.</param>
-    /// <param name="ex">The exception that occurred.</param>
-    /// <param name="sagaId">The saga whose lookup completion failed to publish.</param>
-    [LoggerMessage(
-        EventId = LogEventIds.PublishCompletionError,
-        Level = LogLevel.Error,
-        Message = "Failed to publish lookup completion for saga {SagaId}" )]
-    private static partial void LogPublishCompletionError( ILogger logger, Exception ex, string sagaId );
 
     /// <summary>Logs a failure to publish the rate-limit sentinel for a saga.</summary>
     /// <param name="logger">The logger to write to.</param>

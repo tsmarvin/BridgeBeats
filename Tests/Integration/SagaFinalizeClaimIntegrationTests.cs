@@ -110,7 +110,7 @@ public class SagaFinalizeClaimIntegrationTests {
             } );
 
         // Build a complete saga fixture with one successful provider
-        string resultJson = """{"isrc":"USRC99999001","trackName":"Race Test","artistName":"Test","url":"https://spotify.com/t/1"}""";
+        string resultJson = """{"externalId":"USRC99999001","title":"Race Test","artist":"Test","url":"https://spotify.com/t/1"}""";
         LookupSagaState completeSaga = new( ) {
             SagaId = TestSagaId,
             LookupKey = TestLookupKey,
@@ -248,25 +248,25 @@ public class SagaFinalizeClaimIntegrationTests {
         );
 
         // First acquisition must succeed
-        bool firstClaimed = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
-        Assert.IsTrue( firstClaimed, "First acquisition must succeed" );
+        SagaWriteGuardOutcome firstClaim = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, firstClaim, "First acquisition must succeed" );
 
         // Release the claim
         await _sagaManager.ReleaseFinalizeClaimAsync( TestSagaId, TestContext.CancellationToken );
 
         // Re-acquisition after release must succeed
-        bool reacquired = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
-        Assert.IsTrue( reacquired, "Re-acquisition after release must succeed" );
+        SagaWriteGuardOutcome reacquired = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, reacquired, "Re-acquisition after release must succeed" );
 
         // A further acquisition WITHOUT an intervening release must fail
-        bool duplicateClaimed = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
-        Assert.IsFalse( duplicateClaimed, "A second acquisition without a release must fail" );
+        SagaWriteGuardOutcome duplicateClaim = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
+        Assert.AreEqual( SagaWriteGuardOutcome.Rejected, duplicateClaim, "A second acquisition without a release must fail" );
     }
 
     /// <summary>
     /// Negative control for the failure-retry test: a finalize that succeeds does NOT leave the
     /// claim releasable for a second winner. After success the claim remains held, so a subsequent
-    /// TryClaimFinalizeAsync returns false.
+    /// TryClaimFinalizeAsync is rejected.
     /// </summary>
     [TestMethod]
     [Timeout( 30000, CooperativeCancellation = true )]
@@ -278,14 +278,14 @@ public class SagaFinalizeClaimIntegrationTests {
         );
 
         // Act - first caller wins the claim and does NOT release it on success
-        bool firstClaimed = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
-        Assert.IsTrue( firstClaimed, "First caller must win the claim" );
+        SagaWriteGuardOutcome firstClaim = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, firstClaim, "First caller must win the claim" );
 
         // No ReleaseFinalizeClaimAsync call (simulating the success path)
 
         // Assert - a second caller cannot acquire the claim
-        bool secondClaimed = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
-        Assert.IsFalse( secondClaimed,
+        SagaWriteGuardOutcome secondClaim = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
+        Assert.AreEqual( SagaWriteGuardOutcome.Rejected, secondClaim,
             "Second caller must NOT acquire the claim after a successful finalization (claim is retained on success)" );
     }
 
@@ -303,8 +303,8 @@ public class SagaFinalizeClaimIntegrationTests {
             null, TestContext.CancellationToken
         );
 
-        bool firstClaimed = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
-        Assert.IsTrue( firstClaimed );
+        SagaWriteGuardOutcome firstClaim = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, firstClaim );
 
         // Simulate: the first delivery wrote the final URI
         await _sagaManager.SetFinalResultUriAsync(
@@ -321,10 +321,10 @@ public class SagaFinalizeClaimIntegrationTests {
             } );
 
         // Act - simulate re-delivery: claim attempt must fail (claim still held from first delivery)
-        bool redeliveryClaimed = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
+        SagaWriteGuardOutcome redeliveryClaim = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
 
         // Assert - re-delivery cannot acquire the claim
-        Assert.IsFalse( redeliveryClaimed,
+        Assert.AreEqual( SagaWriteGuardOutcome.Rejected, redeliveryClaim,
             "Re-delivery must not acquire the finalize claim after a successful first delivery" );
 
         // Assert - zero storage calls from the re-delivery path
@@ -346,10 +346,10 @@ public class SagaFinalizeClaimIntegrationTests {
         );
 
         // Act
-        bool claimed = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
+        SagaWriteGuardOutcome claim = await _sagaManager.TryClaimFinalizeAsync( TestSagaId, TestContext.CancellationToken );
 
         // Assert
-        Assert.IsTrue( claimed, "First delivery must successfully acquire the finalize claim" );
+        Assert.AreEqual( SagaWriteGuardOutcome.Acquired, claim, "First delivery must successfully acquire the finalize claim" );
     }
 
 

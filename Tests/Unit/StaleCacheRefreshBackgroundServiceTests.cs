@@ -486,9 +486,9 @@ public class StaleCacheRefreshBackgroundServiceTests {
         DateTime middle = DateTime.UtcNow.AddDays( -60 );
         DateTime newest = DateTime.UtcNow.AddDays( -31 );
 
-        (string, MediaLinkResult) rec1 = MakeStaleRecord( "at://oldest", oldest, isrc: "ISRC_OLDEST" );
-        (string, MediaLinkResult) rec2 = MakeStaleRecord( "at://middle", middle, isrc: "ISRC_MIDDLE" );
-        (string, MediaLinkResult) rec3 = MakeStaleRecord( "at://newest", newest, isrc: "ISRC_NEWEST" );
+        (string, MediaLinkResult) rec1 = MakeStaleRecord( "at://oldest", oldest, isrc: "ISRC-OLDEST" );
+        (string, MediaLinkResult) rec2 = MakeStaleRecord( "at://middle", middle, isrc: "ISRC-MIDDLE" );
+        (string, MediaLinkResult) rec3 = MakeStaleRecord( "at://newest", newest, isrc: "ISRC-NEWEST" );
 
         SetupRecordList( [rec2, rec3, rec1] );
 
@@ -512,11 +512,11 @@ public class StaleCacheRefreshBackgroundServiceTests {
         await service.RunRefreshPassAsync( TestContext.CancellationToken );
 
         Assert.HasCount( 2, sagaLookupKeys, "Expected exactly N=2 records selected" );
-        Assert.Contains( k => k.Contains( "ISRC_OLDEST" ), sagaLookupKeys,
+        Assert.Contains( k => k.Contains( "ISRC-OLDEST" ), sagaLookupKeys,
             "The oldest record must be among the selected." );
-        Assert.Contains( k => k.Contains( "ISRC_MIDDLE" ), sagaLookupKeys,
+        Assert.Contains( k => k.Contains( "ISRC-MIDDLE" ), sagaLookupKeys,
             "The middle record must be among the selected." );
-        Assert.DoesNotContain( k => k.Contains( "ISRC_NEWEST" ), sagaLookupKeys,
+        Assert.DoesNotContain( k => k.Contains( "ISRC-NEWEST" ), sagaLookupKeys,
             "The newest record must NOT be among the selected." );
     }
 
@@ -852,16 +852,49 @@ public class StaleCacheRefreshBackgroundServiceTests {
             "ISRC fallback value should be uppercased" );
     }
 
-    /// <summary>
-    /// One provider absent, IsAlbum=true, UPC present → UpcLookup fallback leg; UPC is trim-only
-    /// (not uppercased).
-    /// </summary>
+    /// <summary>Refresh legs use the first usable external id and its provider's kind and metadata.</summary>
+    /// <param name="externalId">The second provider's ISRC, optionally containing whitespace, lowercase letters or punctuation.</param>
+    [TestMethod]
+    [DataRow( "USRC12345678" )]
+    [DataRow( " usrc12345678 " )]
+    [DataRow( " us!rc12345678 " )]
+    public void DeriveRefreshLegs_UnusableFirstExternalId_UsesNextProviderAnchor( string externalId ) {
+        MediaLinkResult record = new( );
+        record.Results[SupportedProviders.Spotify] = new MusicLookupResult {
+            URL = "https://open.spotify.com/album/3TESTID111",
+            ExternalId = "!!!",
+            IsAlbum = true
+        };
+        record.Results[SupportedProviders.AppleMusic] = new MusicLookupResult {
+            ExternalId = externalId,
+            IsAlbum = false,
+            Title = "Test Track",
+            Artist = "Test Artist"
+        };
+
+        IReadOnlyList<StaleCacheRefreshBackgroundService.RefreshLeg> legs =
+            StaleCacheRefreshBackgroundService.DeriveRefreshLegs(
+                record, [SupportedProviders.Spotify, SupportedProviders.Tidal] );
+
+        Assert.HasCount( 2, legs );
+        StaleCacheRefreshBackgroundService.RefreshLeg native = legs.Single( leg => leg.Provider == SupportedProviders.Spotify );
+        Assert.AreEqual( LookupRequestType.IsrcLookup, native.FallbackLookupType );
+        Assert.AreEqual( "USRC12345678", native.FallbackLookupValue );
+        StaleCacheRefreshBackgroundService.RefreshLeg fallback = legs.Single( leg => leg.Provider == SupportedProviders.Tidal );
+        Assert.AreEqual( LookupRequestType.IsrcLookup, fallback.LookupType );
+        Assert.AreEqual( "USRC12345678", fallback.LookupValue );
+        Assert.IsFalse( fallback.IsAlbum );
+        Assert.AreEqual( "Test Track", fallback.Title );
+        Assert.AreEqual( "Test Artist", fallback.Artist );
+    }
+
+    /// <summary>Missing album providers use the sanitized uppercase UPC from the record key.</summary>
     [TestMethod]
     public void DeriveRefreshLegs_MissingProviderAlbumWithUpc_EmitsUpcFallbackLeg( ) {
         MediaLinkResult record = new( ) { LookedUpAt = DateTime.UtcNow.AddDays( -60 ) };
         record.Results[SupportedProviders.Spotify] = new MusicLookupResult {
             URL = "https://open.spotify.com/album/3TESTID111",
-            ExternalId = "  upc12345  ",
+            ExternalId = "  up!c12345  ",
             IsAlbum = true
         };
         // Tidal absent.
@@ -873,8 +906,7 @@ public class StaleCacheRefreshBackgroundServiceTests {
         StaleCacheRefreshBackgroundService.RefreshLeg tidalFallback =
             legs.Single( l => l.Provider == SupportedProviders.Tidal );
         Assert.AreEqual( LookupRequestType.UpcLookup, tidalFallback.LookupType );
-        Assert.AreEqual( "upc12345", tidalFallback.LookupValue,
-            "UPC fallback value should be trimmed but NOT uppercased" );
+        Assert.AreEqual( "UPC12345", tidalFallback.LookupValue );
     }
 
     /// <summary>
@@ -1190,7 +1222,7 @@ public class StaleCacheRefreshBackgroundServiceTests {
     [TestMethod]
     public async Task RunRefreshPass_RegistersPendingReviewContext( ) {
         const string AtUri = "at://did:plc:test/link.bridgebeats.lookup/track:pending";
-        SetupRecordList( [MakeStaleRecord( AtUri, DateTime.UtcNow.AddDays( -60 ), "PENDING_ISRC" )] );
+        SetupRecordList( [MakeStaleRecord( AtUri, DateTime.UtcNow.AddDays( -60 ), "PENDING-ISRC" )] );
 
         Mock<IRefreshReviewStore> reviewStore = new( );
         _ = reviewStore.Setup( store => store.GetUnresolvedAsync( It.IsAny<CancellationToken>( ) ) )
@@ -1206,7 +1238,7 @@ public class StaleCacheRefreshBackgroundServiceTests {
                 entry.SourceRecordUri == AtUri &&
                 entry.SourceRecordCid == "bafyreitestcid" &&
                 entry.LookupType == LookupRequestType.IsrcLookup &&
-                entry.LookupValue == "PENDING_ISRC" ),
+                entry.LookupValue == "PENDING-ISRC" ),
             It.IsAny<CancellationToken>( ) ), Times.Once );
     }
 
@@ -1408,7 +1440,7 @@ public class StaleCacheRefreshBackgroundServiceTests {
     [TestMethod]
     [Timeout( 30000, CooperativeCancellation = true )]
     public async Task EnqueueRecord_TrackWithIsrc_SeedsSagaWithIsrcKeyAndType( ) {
-        const string Isrc = "testisrc123";
+        const string Isrc = " us!rc12345678 ";
         SetupRecordList( [MakeStaleRecord( "at://track", DateTime.UtcNow.AddDays( -60 ), isrc: Isrc )] );
 
         string? capturedLookupKey = null;
@@ -1432,11 +1464,10 @@ public class StaleCacheRefreshBackgroundServiceTests {
 
         Assert.IsNotNull( capturedLookupKey );
         Assert.AreEqual( LookupRequestType.IsrcLookup, capturedLookupType );
-        Assert.IsTrue( capturedLookupKey.StartsWith( "IsrcLookup:", StringComparison.Ordinal ) );
+        Assert.AreEqual( "IsrcLookup:USRC12345678", capturedLookupKey );
 
         // Dedup parity: the saga id must equal the one an interactive ISRC lookup would produce.
-        string expectedKey = $"IsrcLookup:{Isrc.ToUpperInvariant( )}";
-        string expectedSagaId = ISagaStateManager.GenerateSagaId( expectedKey );
+        string expectedSagaId = ISagaStateManager.GenerateSagaId( capturedLookupKey );
         Assert.AreEqual( expectedSagaId, capturedSagaId );
     }
 
@@ -1585,7 +1616,7 @@ public class StaleCacheRefreshBackgroundServiceTests {
     public async Task RunRefreshPass_SharedSaga_ThreeSweepsPromotesBWithoutDeletingAOwner( ) {
         const string RecordA = "at://shared/a";
         const string RecordB = "at://shared/b";
-        const string SharedIsrc = "SHARED_THREE_SWEEP";
+        const string SharedIsrc = "SHARED-THREE-SWEEP";
         SetupRecordList( [
             MakeStaleRecord( RecordA, DateTime.UtcNow.AddDays( -60 ), isrc: SharedIsrc ),
             MakeStaleRecord( RecordB, DateTime.UtcNow.AddDays( -60 ), isrc: SharedIsrc )
@@ -1650,7 +1681,7 @@ public class StaleCacheRefreshBackgroundServiceTests {
     [TestMethod]
     public async Task RunRefreshPass_ActiveOwner_ReachesThreeSweepsWithoutDeletingSaga( ) {
         const string RecordUri = "at://active-owner";
-        const string Isrc = "ACTIVE_OWNER_THREE_SWEEPS";
+        const string Isrc = "ACTIVE-OWNER-THREE-SWEEPS";
         SetupRecordList( [MakeStaleRecord( RecordUri, DateTime.UtcNow.AddDays( -60 ), Isrc )] );
         string sagaId = ISagaStateManager.GenerateSagaId( $"{LookupRequestType.IsrcLookup}:{Isrc}" );
         LookupSagaState activeSaga = MakeMinimalSaga( ) with { SagaId = sagaId, InstanceToken = "active-owner" };

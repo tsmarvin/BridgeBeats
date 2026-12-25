@@ -6,6 +6,7 @@ using BridgeBeats.Contracts.Interfaces;
 using BridgeBeats.Core.Domain.Providers.Common;
 using BridgeBeats.Core.Domain.Providers.Spotify.Models;
 using BridgeBeats.Core.Infrastructure.Logging;
+using BridgeBeats.Core.Infrastructure.Storage;
 using BridgeBeats.Providers.Spotify;
 
 namespace BridgeBeats.Core.Domain.Providers.Spotify {
@@ -80,27 +81,26 @@ namespace BridgeBeats.Core.Domain.Providers.Spotify {
             foreach ((string id, string artistName) in artistResults) {
                 List<string> artistAlbumIds = [];
                 await foreach ((string albumId, MusicLookupResult album) in ParseArtistAlbumLists( id )) {
-                    if (ValidateSanitizedAlbumTitle( album.Title, sanitizedAlbumTitle )) {
-                        // The Artist Album endpoint doesn't return the albums with external Id's (UPC's) included.
-                        // So we'll perform another direct lookup to get the UPC.
+                    if (!string.IsNullOrWhiteSpace( album.Title ) && ValidateSanitizedAlbumTitle( album.Title, sanitizedAlbumTitle )) {
+                        // The artist's album list omits UPCs. Keep the matched metadata if the full lookup fails.
                         string? body = await NewMusicApiRequest(
                             SpotifyLinkParser.GetAlbumIdURI( albumId ),
                             LookupRequestType.AlbumIdLookup
                         );
 
-                        // This really shouldnt happen, but if something goes wrong we can return what we've already matched.
-                        if (string.IsNullOrWhiteSpace( body )) { return album; }
-
-                        SpotifyAlbum? fullAlbum = JsonSerializer.Deserialize<SpotifyAlbum>( body, SerializerOptions );
-                        if (fullAlbum == null) {
-                            LogDeserializeAlbumFailed( Logger, LookupRequestType.AlbumIdLookup );
+                        if (!string.IsNullOrWhiteSpace( body )) {
+                            SpotifyAlbum? fullAlbum = JsonSerializer.Deserialize<SpotifyAlbum>( body, SerializerOptions );
+                            if (fullAlbum == null) {
+                                LogDeserializeAlbumFailed( Logger, LookupRequestType.AlbumIdLookup );
+                            }
+                            album.ExternalId = fullAlbum?.ExternalIds?.Upc ?? string.Empty;
                         }
-                        album.ExternalId = fullAlbum?.ExternalIds?.Upc ?? string.Empty;
 
-                        return album;
-                    } else {
-                        artistAlbumIds.Add( albumId );
+                        if (RecordKeyGenerator.HasUsableIdentity( album )) { return album; }
                     }
+
+                    // An untitled album can still contain the requested track.
+                    artistAlbumIds.Add( albumId );
                 }
 
                 // If we couldnt match the artist + album combination, try searching for the
@@ -139,7 +139,7 @@ namespace BridgeBeats.Core.Domain.Providers.Spotify {
         /// <summary>Resolves an entity by its Spotify id by fetching it from the album or track endpoint.</summary>
         /// <param name="providerId">The Spotify entity id.</param>
         /// <param name="isAlbum"><see langword="true"/> to fetch an album, <see langword="false"/> for a track.</param>
-        /// <returns>The resolved entity, or <see langword="null"/> when the API returns no body.</returns>
+        /// <returns>The resolved entity, or <see langword="null"/> when the API returns no identifiable result.</returns>
         public override async Task<MusicLookupResult?> GetInfoByIDAsync( string providerId, bool isAlbum ) {
             SpotifyEntity kind = isAlbum ? SpotifyEntity.Album : SpotifyEntity.Track;
             string requestUri = isAlbum
@@ -208,23 +208,7 @@ namespace BridgeBeats.Core.Domain.Providers.Spotify {
                 // Map results back to IDs - position in response matches position in request
                 for (int i = 0; i < idList.Count && i < response.Tracks.Count; i++) {
                     SpotifyTrack? track = response.Tracks[i];
-                    if (track == null) {
-                        // Track not found - null indicates not found
-                        results[idList[i]] = null;
-                    } else {
-                        results[idList[i]] = new MusicLookupResult {
-                            Artist = track.Artists is { Count: > 0 } ? track.Artists[0].Name : string.Empty,
-                            Title = track.Name,
-                            ExternalId = track.ExternalIds?.Isrc ?? string.Empty,
-                            URL = track.ExternalUrls?.Spotify ?? string.Empty,
-                            ArtUrl = track.Album?.Images is { Count: > 0 } ? track.Album.Images[0].Url : string.Empty,
-                            IsAlbum = false,
-                            IsPrimary = true
-                        };
-
-                        // Cache track→artist mapping for genre resolution
-                        CacheTrackArtistMapping( track.Id, track.Artists );
-                    }
+                    results[idList[i]] = track == null ? null : MapTrack( track, isPrimary: true );
                 }
             } catch (Exception ex) {
                 LogParseBulkTracksError( Logger, ex );
@@ -288,20 +272,7 @@ namespace BridgeBeats.Core.Domain.Providers.Spotify {
                 // Map results back to IDs - position in response matches position in request
                 for (int i = 0; i < idList.Count && i < response.Albums.Count; i++) {
                     SpotifyAlbum? album = response.Albums[i];
-                    if (album == null) {
-                        // Album not found - null indicates not found
-                        results[idList[i]] = null;
-                    } else {
-                        results[idList[i]] = new MusicLookupResult {
-                            Artist = album.Artists is { Count: > 0 } ? album.Artists[0].Name : string.Empty,
-                            Title = album.Name,
-                            ExternalId = album.ExternalIds?.Upc ?? string.Empty,
-                            URL = album.ExternalUrls?.Spotify ?? string.Empty,
-                            ArtUrl = album.Images is { Count: > 0 } ? album.Images[0].Url : string.Empty,
-                            IsAlbum = true,
-                            IsPrimary = true
-                        };
-                    }
+                    results[idList[i]] = album == null ? null : MapAlbum( album, isPrimary: true );
                 }
             } catch (Exception ex) {
                 LogParseBulkAlbumsError( Logger, ex );
@@ -497,8 +468,8 @@ namespace BridgeBeats.Core.Domain.Providers.Spotify {
         /// <param name="kind">The entity kind; determines album-versus-track mapping.</param>
         /// <param name="isPrimary">Whether to mark the result as the primary provider result.</param>
         /// <returns>
-        /// The mapped result, or <see langword="null"/> when deserialization fails. As a side effect, a
-        /// track's artist mapping is cached.
+        /// The mapped result, or <see langword="null"/> when deserialization fails or the item has
+        /// no external id, title, or artist. A valid track's artist mapping is cached.
         /// </returns>
         private MusicLookupResult? ParseSpotifyResponse(
             JsonElement element,
@@ -506,12 +477,6 @@ namespace BridgeBeats.Core.Domain.Providers.Spotify {
             SpotifyEntity kind,
             bool? isPrimary
         ) {
-            bool isAlbum = kind == SpotifyEntity.Album;
-            MusicLookupResult result = new() {
-                IsAlbum = isAlbum,
-                IsPrimary = isPrimary ?? false
-            };
-
             try {
                 switch (kind) {
                     case SpotifyEntity.Album:
@@ -520,46 +485,74 @@ namespace BridgeBeats.Core.Domain.Providers.Spotify {
                             LogDeserializeAlbumFailed( Logger, lookupKey );
                             return null;
                         }
-                        result.Artist = albumData.Artists != null && albumData.Artists.Count > 0
-                                        ? albumData.Artists[0].Name
-                                        : string.Empty;
-                        result.Title = albumData.Name;
-                        result.ExternalId = albumData.ExternalIds?.Upc ?? string.Empty;
-                        result.URL = albumData.ExternalUrls != null ? albumData.ExternalUrls.Spotify : string.Empty;
-                        result.ArtUrl = albumData.Images.Count > 0
-                                        ? albumData.Images[0].Url
-                                        : string.Empty;
-                        break;
+                        return MapAlbum( albumData, isPrimary ?? false );
                     case SpotifyEntity.Track:
                         SpotifyTrack? trackData = element.Deserialize<SpotifyTrack>( SerializerOptions );
                         if (trackData == null) {
                             LogDeserializeTrackFailed( Logger, lookupKey );
                             return null;
                         }
-                        result.Artist = trackData.Artists != null && trackData.Artists.Count > 0
-                                        ? trackData.Artists[0].Name
-                                        : string.Empty;
-                        result.Title = trackData.Name;
-                        result.ExternalId = trackData.ExternalIds?.Isrc ?? string.Empty;
-                        result.URL = trackData.ExternalUrls != null ? trackData.ExternalUrls.Spotify : string.Empty;
-                        result.ArtUrl = trackData.Album?.Images != null && trackData.Album.Images.Count > 0
-                                        ? trackData.Album.Images[0].Url
-                                        : string.Empty;
-
-                        // Cache track→artist mapping for genre resolution (fire and forget)
-                        if (trackData.Artists != null) {
-                            CacheTrackArtistMapping( trackData.Id, trackData.Artists );
-                        }
-                        break;
+                        return MapTrack( trackData, isPrimary ?? false );
+                    default:
+                        return null;
                 }
-
-                return result;
             } catch (Exception ex) {
                 LogParseResponseError( Logger, ex, lookupKey );
                 LogJsonElementSerialized( Logger, element, SerializerOptions );
                 return null;
             }
         }
+
+        /// <summary>Maps a single or bulk track and caches its artist mapping when identifiable.</summary>
+        /// <param name="track">The track from Spotify.</param>
+        /// <param name="isPrimary">Whether this track seeded the lookup.</param>
+        /// <returns>The mapped track, or <see langword="null"/> if it lacks a usable ISRC, title, and artist.</returns>
+        private MusicLookupResult? MapTrack( SpotifyTrack track, bool isPrimary ) {
+            MusicLookupResult result = new( ) {
+                Artist = GetArtistName( track.Artists ),
+                Title = track.Name ?? string.Empty,
+                ExternalId = track.ExternalIds?.Isrc ?? string.Empty,
+                URL = track.ExternalUrls?.Spotify ?? string.Empty,
+                ArtUrl = GetArtUrl( track.Album?.Images ),
+                IsAlbum = false,
+                IsPrimary = isPrimary
+            };
+
+            if (!RecordKeyGenerator.HasUsableIdentity( result )) { return null; }
+
+            _ = CacheTrackArtistMappingAsync( track.Id, track.Artists );
+            return result;
+        }
+
+        /// <summary>Maps an album from a single or bulk lookup.</summary>
+        /// <param name="album">The album from Spotify.</param>
+        /// <param name="isPrimary">Whether this album seeded the lookup.</param>
+        /// <returns>The mapped album, or <see langword="null"/> if it lacks a usable UPC, title, and artist.</returns>
+        private static MusicLookupResult? MapAlbum( SpotifyAlbum album, bool isPrimary ) {
+            MusicLookupResult result = new( ) {
+                Artist = GetArtistName( album.Artists ),
+                Title = album.Name ?? string.Empty,
+                ExternalId = album.ExternalIds?.Upc ?? string.Empty,
+                URL = album.ExternalUrls?.Spotify ?? string.Empty,
+                ArtUrl = GetArtUrl( album.Images ),
+                IsAlbum = true,
+                IsPrimary = isPrimary
+            };
+
+            return RecordKeyGenerator.HasUsableIdentity( result ) ? result : null;
+        }
+
+        /// <summary>Reads the first artist credited on a Spotify track or album.</summary>
+        /// <param name="artists">The artists returned by Spotify.</param>
+        /// <returns>The first artist's name, or an empty string when missing.</returns>
+        private static string GetArtistName( List<SpotifyArtistSimplified>? artists )
+            => artists is { Count: > 0 } ? artists[0]?.Name ?? string.Empty : string.Empty;
+
+        /// <summary>Reads the first artwork URL for a Spotify album.</summary>
+        /// <param name="images">The album images returned by Spotify.</param>
+        /// <returns>The first image URL, or an empty string when missing.</returns>
+        private static string GetArtUrl( List<SpotifyImage>? images )
+            => images is { Count: > 0 } ? images[0]?.Url ?? string.Empty : string.Empty;
 
         /// <summary>
         /// Searches Spotify for an artist name and collects every matching artist's id and name across
@@ -607,8 +600,8 @@ namespace BridgeBeats.Core.Domain.Providers.Spotify {
         /// </summary>
         /// <param name="id">The Spotify artist id whose albums to enumerate.</param>
         /// <returns>
-        /// An async stream of (album id, partial result) tuples; the stream ends when a page request
-        /// fails or no further pages remain. The yielded result has no external id populated.
+        /// An async stream of album ids and partial results. Albums with an id are included even
+        /// when their metadata is missing so callers can search their tracks.
         /// </returns>
         private async IAsyncEnumerable<(string id, MusicLookupResult album)> ParseArtistAlbumLists( string id ) {
 
@@ -620,14 +613,17 @@ namespace BridgeBeats.Core.Domain.Providers.Spotify {
                 if (paging == null || paging.Items.Count == 0) { yield break; }
 
                 foreach (SpotifyAlbumSimplified album in paging.Items) {
-                    yield return (album.Id, new MusicLookupResult {
-                        Artist = album.Artists != null && album.Artists.Count > 0 ? album.Artists[0].Name : string.Empty,
-                        Title = album.Name,
+                    if (string.IsNullOrWhiteSpace( album.Id )) { continue; }
+
+                    MusicLookupResult result = new( ) {
+                        Artist = GetArtistName( album.Artists ),
+                        Title = album.Name ?? string.Empty,
                         ExternalId = string.Empty, // Will be filled in later if matched
-                        URL = album.ExternalUrls != null ? album.ExternalUrls.Spotify : string.Empty,
-                        ArtUrl = album.Images != null && album.Images.Count > 0 ? album.Images[0].Url : string.Empty,
+                        URL = album.ExternalUrls?.Spotify ?? string.Empty,
+                        ArtUrl = GetArtUrl( album.Images ),
                         IsAlbum = true
-                    });
+                    };
+                    yield return (album.Id, result);
                 }
 
                 body = string.IsNullOrWhiteSpace( paging.Next )
@@ -643,14 +639,14 @@ namespace BridgeBeats.Core.Domain.Providers.Spotify {
         /// <param name="albumId">The Spotify album id whose tracks to scan.</param>
         /// <param name="sanitizedSongTitle">The target song title, already sanitized, to match against.</param>
         /// <returns>
-        /// The matched track (fully populated when the per-track fetch succeeds, otherwise a lightweight
-        /// result), or <see langword="null"/> when no track matches across all pages.
+        /// The full track when identifiable, otherwise the matched album listing, or
+        /// <see langword="null"/> when no usable match exists.
         /// </returns>
         private async Task<MusicLookupResult?> ParseAlbumTrackListsAsync(
             string albumId,
             string sanitizedSongTitle
         ) {
-            string? body = await NewMusicApiRequest(SpotifyLinkParser.GetAlbumTracksURI(albumId), LookupRequestType.AlbumTrackLookup);
+            string? body = await NewMusicApiRequest( SpotifyLinkParser.GetAlbumTracksURI( albumId ), LookupRequestType.AlbumTrackLookup );
             if (body == null) { return null; }
 
             do {
@@ -658,33 +654,18 @@ namespace BridgeBeats.Core.Domain.Providers.Spotify {
                 if (paging == null || paging.Items.Count == 0) { return null; }
 
                 foreach (SpotifyTrackSimplified track in paging.Items) {
+                    if (string.IsNullOrWhiteSpace( track.Name )) { continue; }
+
                     if (SanitizeSongTitle( track.Name ).Equals( sanitizedSongTitle, StringComparison.InvariantCultureIgnoreCase )) {
-
                         string? trackBody = await NewMusicApiRequest( SpotifyLinkParser.GetTrackIdURI( track.Id ), LookupRequestType.SongIdLookup );
-
-                        // This shouldn't happen, but if we cant fetch full track details, return simplified track data
-                        if (trackBody == null) {
-                            return new MusicLookupResult {
-                                Artist = track.Artists != null && track.Artists.Count > 0 ? track.Artists[0].Name : string.Empty,
-                                Title = track.Name,
-                                ExternalId = string.Empty,
-                                URL = track.ExternalUrls != null ? track.ExternalUrls.Spotify : string.Empty,
-                                IsAlbum = false
-                            };
+                        SpotifyTrack? fullTrack = null;
+                        if (!string.IsNullOrWhiteSpace( trackBody )) {
+                            fullTrack = JsonSerializer.Deserialize<SpotifyTrack>( trackBody, SerializerOptions );
+                            if (fullTrack is null) {
+                                LogDeserializeTrackFailed( Logger, LookupRequestType.SongIdLookup );
+                            }
                         }
-
-                        SpotifyTrack? fullTrack = JsonSerializer.Deserialize<SpotifyTrack>( trackBody );
-                        if (fullTrack == null) {
-                            LogDeserializeTrackFailed( Logger, LookupRequestType.SongIdLookup );
-                            return null;
-                        }
-                        return new MusicLookupResult {
-                            Artist = fullTrack.Artists != null && fullTrack.Artists.Count > 0 ? fullTrack.Artists[0].Name : string.Empty,
-                            Title = fullTrack.Name,
-                            ExternalId = fullTrack.ExternalIds?.Isrc ?? string.Empty,
-                            URL = fullTrack.ExternalUrls != null ? fullTrack.ExternalUrls.Spotify : string.Empty,
-                            IsAlbum = false
-                        };
+                        return MapAlbumTrack( track, fullTrack );
                     }
                 }
 
@@ -696,37 +677,49 @@ namespace BridgeBeats.Core.Domain.Providers.Spotify {
             return null;
         }
 
+        /// <summary>Prefers full track details while retaining a title match when Spotify returns only a stub.</summary>
+        /// <param name="track">The matching track from the album listing.</param>
+        /// <param name="fullTrack">The full track, if available.</param>
+        /// <returns>The first identifiable result, or <see langword="null"/> if both responses lack identity.</returns>
+        internal MusicLookupResult? MapAlbumTrack( SpotifyTrackSimplified track, SpotifyTrack? fullTrack ) {
+            if (fullTrack is not null && MapTrack( fullTrack, isPrimary: false ) is { } result) {
+                return result;
+            }
+
+            MusicLookupResult simplifiedResult = new( ) {
+                Artist = GetArtistName( track.Artists ),
+                Title = track.Name ?? string.Empty,
+                URL = track.ExternalUrls?.Spotify ?? string.Empty,
+                IsAlbum = false
+            };
+            return RecordKeyGenerator.HasUsableIdentity( simplifiedResult ) ? simplifiedResult : null;
+        }
+
         /// <summary>
-        /// Caches the track→artist mapping for later genre resolution via batch worker. Fires and forgets
-        /// to avoid blocking the main response.
+        /// Starts the track-to-artist cache write during mapping so the lookup can return
+        /// without awaiting the cache or the artist refresh queue.
         /// </summary>
         /// <param name="trackId">The Spotify track ID.</param>
-        /// <param name="artists">The list of artists on the track; only those with a non-empty id are used.</param>
-        /// <remarks>
-        /// No-ops when the track id is blank or no usable artist ids are present. The cache work runs on
-        /// a background task whose failures are logged and swallowed, so the caller is never blocked or
-        /// made to fail by caching errors.
-        /// </remarks>
-        private void CacheTrackArtistMapping( string trackId, List<SpotifyArtistSimplified> artists ) {
-            if (string.IsNullOrWhiteSpace( trackId ) || artists.Count == 0) {
+        /// <param name="artists">The track's artists, or <see langword="null"/> if missing. Only non-empty ids are cached.</param>
+        /// <returns>A task that completes after the best-effort cache operations finish.</returns>
+        /// <remarks>Skips empty ids and logs cache failures without failing the lookup.</remarks>
+        private async Task CacheTrackArtistMappingAsync( string trackId, List<SpotifyArtistSimplified>? artists ) {
+            if (string.IsNullOrWhiteSpace( trackId ) || artists is null || artists.Count == 0) {
                 return;
             }
 
-            List<string> artistIds = [.. artists
-                .Where( a => !string.IsNullOrWhiteSpace( a.Id ) )
-                .Select( a => a.Id )];
+            try {
+                List<string> artistIds = [.. artists
+                    .Where( a => !string.IsNullOrWhiteSpace( a.Id ) )
+                    .Select( a => a.Id )];
 
-            if (artistIds.Count == 0) { return; }
+                if (artistIds.Count == 0) { return; }
 
-            // Fire and forget - don't block the response
-            _ = Task.Run( async ( ) => {
-                try {
-                    await genreCache.SetTrackArtistMappingAsync( SupportedProviders.Spotify, trackId, artistIds );
-                    await genreCache.EnqueueArtistsForRefreshAsync( SupportedProviders.Spotify, artistIds );
-                } catch (Exception ex) {
-                    LogCacheTrackMappingFailed( Logger, ex, trackId );
-                }
-            } );
+                await genreCache.SetTrackArtistMappingAsync( SupportedProviders.Spotify, trackId, artistIds );
+                await genreCache.EnqueueArtistsForRefreshAsync( SupportedProviders.Spotify, artistIds );
+            } catch (Exception ex) {
+                LogCacheTrackMappingFailed( Logger, ex, trackId );
+            }
         }
 
         #region LoggerMessage Methods

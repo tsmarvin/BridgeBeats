@@ -1,9 +1,13 @@
+using System.Diagnostics.Metrics;
+using BridgeBeats.Contracts.Constants;
 using BridgeBeats.Contracts.DTOs;
 using BridgeBeats.Contracts.Enums;
 using BridgeBeats.Contracts.Interfaces;
 using BridgeBeats.Contracts.Records;
 using BridgeBeats.Core.Domain.Services.Queue;
+using BridgeBeats.Core.Infrastructure.Queue;
 using BridgeBeats.Worker.SagaCoordinator;
+using BridgeBeats.Worker.SagaCoordinator.Logging;
 using Microsoft.Extensions.Logging;
 using Moq;
 using StackExchange.Redis;
@@ -98,18 +102,18 @@ public class SagaCoordinatorBackgroundServiceTests {
         // By default the coordinator wins the finalize claim (no concurrent handler)
         _ = _sagaManagerMock
             .Setup( s => s.TryClaimFinalizeAsync( It.IsAny<string>( ), "instance-current", It.IsAny<CancellationToken>( ) ) )
-            .ReturnsAsync( true );
+            .ReturnsAsync( SagaWriteGuardOutcome.Acquired );
         _ = _sagaManagerMock
             .Setup( s => s.TryClaimFinalizeAsync( It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ) )
-            .ReturnsAsync( true );
+            .ReturnsAsync( SagaWriteGuardOutcome.Acquired );
 
         // By default the write-generation CAS advances (first call wins per generation)
         _ = _sagaManagerMock
             .Setup( s => s.TryAdvanceWriteGenerationAsync( It.IsAny<string>( ), It.IsAny<int>( ), "instance-current", It.IsAny<CancellationToken>( ) ) )
-            .ReturnsAsync( true );
+            .ReturnsAsync( SagaWriteGuardOutcome.Acquired );
         _ = _sagaManagerMock
             .Setup( s => s.TryAdvanceWriteGenerationAsync( It.IsAny<string>( ), It.IsAny<int>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ) )
-            .ReturnsAsync( true );
+            .ReturnsAsync( SagaWriteGuardOutcome.Acquired );
 
         // Token-fenced coordinator mutations succeed by default. Individual tests override these
         // setups when exercising a lost instance race or a failed durable write.
@@ -650,7 +654,7 @@ public class SagaCoordinatorBackgroundServiceTests {
             saga = saga with {
                 ProviderStates = new Dictionary<SupportedProviders, ProviderLookupState>( saga.ProviderStates ) {
                     [SupportedProviders.AppleMusic] = new( SupportedProviders.AppleMusic, true, true,
-                        "{\"isrc\":\"USRC12345678\",\"trackName\":\"Track\",\"artistName\":\"Artist\",\"url\":\"https://example.test\"}",
+                        "{\"externalId\":\"USRC12345678\",\"title\":\"Track\",\"artist\":\"Artist\",\"url\":\"https://example.test\"}",
                         DateTimeOffset.UtcNow, null )
                 }
             };
@@ -809,7 +813,7 @@ public class SagaCoordinatorBackgroundServiceTests {
             .ReturnsAsync( failedX );
         _ = _sagaManagerMock.Setup( manager => manager.TryClaimFinalizeAsync(
                 failedX.SagaId, failedX.InstanceToken!, It.IsAny<CancellationToken>( ) ) )
-            .ReturnsAsync( false );
+            .ReturnsAsync( SagaWriteGuardOutcome.Rejected );
         _ = reviewStore.Setup( store => store.GetPendingForSagaAsync(
                 failedX.SagaId, It.IsAny<CancellationToken>( ) ) )
             .ReturnsAsync( [reviewEntry] );
@@ -1872,6 +1876,94 @@ public class SagaCoordinatorBackgroundServiceTests {
         );
     }
 
+    /// <summary>
+    /// Verifies that an external id with no usable characters is neither looked up in the cache nor
+    /// queued. A usable sibling id drives the fan-out instead, in its sanitized form and with that
+    /// sibling's title and artist; without one the saga finalizes with no secondary lookups.
+    /// </summary>
+    /// <param name="hasUsableSibling">Whether a second provider supplies a usable external id.</param>
+    /// <returns>A task that completes when the cache and queue calls have been verified.</returns>
+    [TestMethod]
+    [DataRow( true )]
+    [DataRow( false )]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task Polling_WhenFirstExternalIdIsUnusable_FansOutOnlyFromUsableSibling( bool hasUsableSibling ) {
+        // Arrange
+        SagaCoordinatorBackgroundService service = CreateService( );
+        LookupSagaState uriSaga = CreateUriLookupSaga( );
+        ProviderLookupState spotifyState = uriSaga.ProviderStates[SupportedProviders.Spotify];
+        uriSaga.ProviderStates[SupportedProviders.Spotify] = spotifyState with {
+            ResultJson = """{"externalId":"!!!","title":"Test Song","artist":"Test Artist","isAlbum":false}"""
+        };
+        if (hasUsableSibling) {
+            uriSaga.ProviderStates[SupportedProviders.AppleMusic] = spotifyState with {
+                Provider = SupportedProviders.AppleMusic,
+                ResultJson = """{"externalId":"USRC 12345678","title":"Sibling Song","artist":"Sibling Artist","isAlbum":false}"""
+            };
+        }
+
+        _ = _sagaManagerMock.Setup( s => s.GetPendingReconciliationAsync(
+                It.IsAny<TimeSpan>( ),
+                It.IsAny<int>( ),
+                It.IsAny<CancellationToken>( )
+            ) )
+            .ReturnsAsync( [uriSaga] );
+        _ = _cacheRepositoryMock
+            .Setup( c => c.TryGetCachedResultByISRCAsync( It.IsAny<string>( ) ) )
+            .ReturnsAsync( ((MediaLinkResult result, string recordUri, bool isStale)?)null );
+
+        Mock<IRequestQueue<QueuedLookupRequest>> queueMock = new( );
+        _ = _queueResolverMock
+            .Setup( r => r.GetQueue( It.IsAny<SupportedProviders>( ) ) )
+            .Returns( queueMock.Object );
+        _ = _atProtoStorageMock
+            .Setup( a => a.StoreMediaLinkResultAsync( It.IsAny<MediaLinkResult>( ), It.IsAny<CancellationToken>( ) ) )
+            .ReturnsAsync( TestRecordUri );
+
+        // Act - polling runs immediately on startup
+        using CancellationTokenSource cts = new( );
+        _ = service.StartAsync( cts.Token );
+        await Task.Delay( 250, TestContext.CancellationToken );
+        await cts.CancelAsync( );
+
+        try {
+            await service.StopAsync( CancellationToken.None );
+        } catch (OperationCanceledException) {
+            // Expected
+        }
+
+        // Assert - only the sanitized sibling id reaches the cache and the one missing provider
+        Times fanOutCalls = hasUsableSibling ? Times.Once( ) : Times.Never( );
+        _cacheRepositoryMock.Verify( c => c.TryGetCachedResultByISRCAsync( It.IsAny<string>( ) ), fanOutCalls );
+        _cacheRepositoryMock.Verify( c => c.TryGetCachedResultByISRCAsync( "USRC12345678" ), fanOutCalls );
+        queueMock.Verify(
+            q => q.EnqueueAsync( It.IsAny<QueuedLookupRequest>( ), It.IsAny<QueuePriority>( ), It.IsAny<CancellationToken>( ) ),
+            fanOutCalls
+        );
+        queueMock.Verify(
+            q => q.EnqueueAsync(
+                It.Is<QueuedLookupRequest>( r =>
+                    r.Provider == SupportedProviders.Tidal
+                    && r.LookupType == LookupRequestType.IsrcLookup
+                    && r.LookupValue == "USRC12345678"
+                    && r.Title == "Sibling Song"
+                    && r.Artist == "Sibling Artist" ),
+                QueuePriority.Interactive,
+                It.IsAny<CancellationToken>( ) ),
+            fanOutCalls
+        );
+
+        // Assert - the saga stays open only while the sibling's fan-out is outstanding
+        _sagaManagerMock.Verify(
+            s => s.TrySetPartialResultUriAsync( TestSagaId, TestRecordUri, "instance-current", It.IsAny<CancellationToken>( ) ),
+            fanOutCalls
+        );
+        _sagaManagerMock.Verify(
+            s => s.TrySetFinalResultUriAsync( TestSagaId, TestRecordUri, "instance-current", It.IsAny<CancellationToken>( ) ),
+            hasUsableSibling ? Times.Never( ) : Times.Once( )
+        );
+    }
+
     #endregion
 
     #region Finalize Claim Tests
@@ -1898,7 +1990,7 @@ public class SagaCoordinatorBackgroundServiceTests {
         // Finalize claim is already held by a concurrent handler
         _ = _sagaManagerMock
             .Setup( s => s.TryClaimFinalizeAsync( It.IsAny<string>( ), "instance-current", It.IsAny<CancellationToken>( ) ) )
-            .ReturnsAsync( false );
+            .ReturnsAsync( SagaWriteGuardOutcome.Rejected );
 
         // Act
         using CancellationTokenSource cts = new( );
@@ -1950,7 +2042,7 @@ public class SagaCoordinatorBackgroundServiceTests {
         // Arrange
         SagaCoordinatorBackgroundService service = CreateService( );
 
-        string resultJson = """{"isrc":"USRC12345678","trackName":"Test Song","artistName":"Test Artist","url":"https://open.spotify.com/track/abc123"}""";
+        string resultJson = """{"externalId":"USRC12345678","title":"Test Song","artist":"Test Artist","url":"https://open.spotify.com/track/abc123"}""";
         LookupSagaState partialSaga = new( ) {
             SagaId = TestSagaId,
             LookupKey = TestLookupKey,
@@ -1975,12 +2067,16 @@ public class SagaCoordinatorBackgroundServiceTests {
         // The generation was already advanced by a concurrent handler
         _ = _sagaManagerMock
             .Setup( s => s.TryAdvanceWriteGenerationAsync( It.IsAny<string>( ), It.IsAny<int>( ), "instance-current", It.IsAny<CancellationToken>( ) ) )
-            .ReturnsAsync( false );
+            .ReturnsAsync( SagaWriteGuardOutcome.Rejected );
 
         using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource( TestContext.CancellationToken );
 
         // Act - drive via the parameterized write entry point
-        await service.InvokeWriteForTestAsync( partialSaga, terminal: false, cts.Token );
+        List<string> outcomes = await CaptureLifecycleOutcomesAsync(
+            ( ) => service.InvokeWriteForTestAsync( partialSaga, terminal: false, cts.Token ) );
+
+        // Assert - A lost generation race is routine and must not be reported as an expiring saga
+        Assert.IsEmpty( outcomes );
 
         // Assert - No PDS write (the loser must be completely silent)
         _atProtoStorageMock.Verify(
@@ -1997,6 +2093,119 @@ public class SagaCoordinatorBackgroundServiceTests {
         // Assert - Finalize claim never acquired on the non-terminal path
         _sagaManagerMock.Verify(
             s => s.TryClaimFinalizeAsync( It.IsAny<string>( ), "instance-current", It.IsAny<CancellationToken>( ) ),
+            Times.Never
+        );
+    }
+
+    /// <summary>
+    /// Verifies that a terminal handler refused the finalize claim writes nothing and reports why: a
+    /// saga about to expire is logged and counted as <c>finalize_skipped_expiring</c>, and a claim held
+    /// by another handler as <c>finalize_claim_lost</c>. Neither is ever reported as the other.
+    /// </summary>
+    /// <param name="claimOutcome">The refusal returned by the saga manager.</param>
+    /// <param name="expectedLifecycleOutcome">The only lifecycle outcome that may be recorded.</param>
+    /// <param name="expectedEventId">The log event id that must be written once.</param>
+    /// <param name="unexpectedEventId">The log event id of the other refusal, which must not be written.</param>
+    /// <returns>A task that completes when the refusal has been verified.</returns>
+    [TestMethod]
+    [DataRow( SagaWriteGuardOutcome.SkippedExpiring, "finalize_skipped_expiring",
+        LogEventIds.FinalizationSkippedExpiring, LogEventIds.FinalizationClaimLost )]
+    [DataRow( SagaWriteGuardOutcome.Rejected, "finalize_claim_lost",
+        LogEventIds.FinalizationClaimLost, LogEventIds.FinalizationSkippedExpiring )]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task WriteResult_Terminal_WhenClaimRefused_SkipsPdsAndReportsReason(
+        SagaWriteGuardOutcome claimOutcome,
+        string expectedLifecycleOutcome,
+        int expectedEventId,
+        int unexpectedEventId
+    ) {
+        // Arrange
+        SagaCoordinatorBackgroundService service = CreateService( );
+        LookupSagaState completeSaga = CreateCompleteSaga( );
+        _ = _loggerMock.Setup( l => l.IsEnabled( It.IsAny<LogLevel>( ) ) ).Returns( true );
+        _ = _sagaManagerMock
+            .Setup( s => s.TryClaimFinalizeAsync( TestSagaId, "instance-current", It.IsAny<CancellationToken>( ) ) )
+            .ReturnsAsync( claimOutcome );
+
+        // Act
+        List<string> outcomes = await CaptureLifecycleOutcomesAsync(
+            ( ) => service.InvokeWriteForTestAsync( completeSaga, terminal: true, TestContext.CancellationToken ) );
+
+        // Assert - the refusal is reported once, under its own outcome and event id
+        Assert.HasCount( 1, outcomes );
+        Assert.AreEqual( expectedLifecycleOutcome, outcomes[0] );
+        VerifyLogged( expectedEventId, Times.Once( ) );
+        VerifyLogged( unexpectedEventId, Times.Never( ) );
+
+        // Assert - nothing is written, announced to waiters, or cleaned up
+        _atProtoStorageMock.Verify(
+            a => a.StoreMediaLinkResultAsync( It.IsAny<MediaLinkResult>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never
+        );
+        _sagaManagerMock.Verify(
+            s => s.TrySetFinalResultUriAsync( It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never
+        );
+        _sagaManagerMock.Verify(
+            s => s.TryReleaseFinalizeClaimAsync( It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never,
+            "A claim that was never acquired must not be released"
+        );
+        _sagaManagerMock.Verify(
+            s => s.TryDeleteAsync( It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never
+        );
+        _deduplicatorMock.Verify(
+            d => d.ReleaseAsync( It.IsAny<string>( ), It.IsAny<string?>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never
+        );
+    }
+
+    /// <summary>
+    /// Verifies that a partial write refused because the saga is about to expire never reaches the PDS
+    /// and is logged and counted as <c>partial_skipped_expiring</c>. The generation was never advanced,
+    /// so it must not be reset either. Pairs with
+    /// <see cref="WriteResult_NonTerminal_WhenGenerationCasLost_IsCompletelySilent"/>, where a lost
+    /// generation race records nothing.
+    /// </summary>
+    /// <returns>A task that completes when the refusal has been verified.</returns>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task WriteResult_NonTerminal_WhenSagaIsExpiring_SkipsPdsAndReportsReason( ) {
+        // Arrange
+        SagaCoordinatorBackgroundService service = CreateService( );
+        LookupSagaState partialSaga = CreateCompleteSaga( ) with { IsPartial = true };
+        _ = _loggerMock.Setup( l => l.IsEnabled( It.IsAny<LogLevel>( ) ) ).Returns( true );
+        _ = _sagaManagerMock
+            .Setup( s => s.TryAdvanceWriteGenerationAsync( TestSagaId, 1, "instance-current", It.IsAny<CancellationToken>( ) ) )
+            .ReturnsAsync( SagaWriteGuardOutcome.SkippedExpiring );
+
+        // Act
+        List<string> outcomes = await CaptureLifecycleOutcomesAsync(
+            ( ) => service.InvokeWriteForTestAsync( partialSaga, terminal: false, TestContext.CancellationToken ) );
+
+        // Assert - the refusal is reported once, under its own outcome and event id
+        Assert.HasCount( 1, outcomes );
+        Assert.AreEqual( "partial_skipped_expiring", outcomes[0] );
+        VerifyLogged( LogEventIds.PartialWriteSkippedExpiring, Times.Once( ) );
+        VerifyLogged( LogEventIds.FinalizationClaimLost, Times.Never( ) );
+
+        // Assert - nothing is written, rolled back, or announced to waiters
+        _atProtoStorageMock.Verify(
+            a => a.StoreMediaLinkResultAsync( It.IsAny<MediaLinkResult>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never
+        );
+        _sagaManagerMock.Verify(
+            s => s.TrySetPartialResultUriAsync( It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never
+        );
+        _sagaManagerMock.Verify(
+            s => s.TryResetWriteGenerationAsync( It.IsAny<string>( ), It.IsAny<int>( ), It.IsAny<int>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never,
+            "A generation that was never advanced must not be reset"
+        );
+        _deduplicatorMock.Verify(
+            d => d.ReleaseAsync( It.IsAny<string>( ), It.IsAny<string?>( ), It.IsAny<CancellationToken>( ) ),
             Times.Never
         );
     }
@@ -2108,6 +2317,69 @@ public class SagaCoordinatorBackgroundServiceTests {
         // Assert - Dedup lock released with null to unblock waiters
         _deduplicatorMock.Verify(
             d => d.ReleaseAsync( completeSaga.LookupKey, null, It.IsAny<CancellationToken>( ) ),
+            Times.Once
+        );
+    }
+
+    /// <summary>
+    /// Verifies that failing to hand back the finalize claim after a failed terminal PDS write does not
+    /// stop the dedup lock from being released, so waiters are not left blocked.
+    /// </summary>
+    /// <returns>A task that completes when the dedup release has been verified.</returns>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task Finalize_WhenPdsWriteAndClaimReleaseFail_StillReleasesDedup( ) {
+        // Arrange
+        SagaCoordinatorBackgroundService service = CreateService( );
+        LookupSagaState completeSaga = CreateCompleteSaga( );
+
+        _ = _atProtoStorageMock
+            .Setup( a => a.StoreMediaLinkResultAsync( It.IsAny<MediaLinkResult>( ), It.IsAny<CancellationToken>( ) ) )
+            .ThrowsAsync( new InvalidOperationException( "PDS unavailable" ) );
+        _ = _sagaManagerMock
+            .Setup( s => s.TryReleaseFinalizeClaimAsync( TestSagaId, "instance-current", It.IsAny<CancellationToken>( ) ) )
+            .ThrowsAsync( new InvalidOperationException( "release failure" ) );
+
+        // Act
+        await service.InvokeFinalizeForTestAsync( completeSaga, TestContext.CancellationToken );
+
+        // Assert
+        _sagaManagerMock.Verify(
+            s => s.TryReleaseFinalizeClaimAsync( TestSagaId, "instance-current", CancellationToken.None ),
+            Times.Once
+        );
+        _deduplicatorMock.Verify(
+            d => d.ReleaseAsync( completeSaga.LookupKey, null, It.IsAny<CancellationToken>( ) ),
+            Times.Once
+        );
+    }
+
+    /// <summary>
+    /// Verifies that failing to hand back the finalize claim during a cancelled terminal PDS write does
+    /// not replace the cancellation with the release error.
+    /// </summary>
+    /// <returns>A task that completes when the propagated exception has been verified.</returns>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task Finalize_WhenCancelledAndClaimReleaseFails_PropagatesCancellation( ) {
+        // Arrange
+        SagaCoordinatorBackgroundService service = CreateService( );
+        LookupSagaState completeSaga = CreateCompleteSaga( );
+
+        _ = _atProtoStorageMock
+            .Setup( a => a.StoreMediaLinkResultAsync( It.IsAny<MediaLinkResult>( ), It.IsAny<CancellationToken>( ) ) )
+            .ThrowsAsync( new OperationCanceledException( ) );
+        _ = _sagaManagerMock
+            .Setup( s => s.TryReleaseFinalizeClaimAsync( TestSagaId, "instance-current", It.IsAny<CancellationToken>( ) ) )
+            .ThrowsAsync( new InvalidOperationException( "release failure" ) );
+
+        // Act
+        _ = await Assert.ThrowsExactlyAsync<OperationCanceledException>(
+            ( ) => service.InvokeFinalizeForTestAsync( completeSaga, TestContext.CancellationToken ) );
+
+        // Assert
+        _sagaManagerMock.Verify(
+            s => s.TryReleaseFinalizeClaimAsync( TestSagaId, "instance-current", CancellationToken.None ),
             Times.Once
         );
     }
@@ -2498,15 +2770,15 @@ public class SagaCoordinatorBackgroundServiceTests {
             .ReturnsAsync( ( string _, int gen, string _, CancellationToken _ ) => {
                 if (gen > storedGeneration) {
                     storedGeneration = gen;
-                    return true;
+                    return SagaWriteGuardOutcome.Acquired;
                 }
-                return false;
+                return SagaWriteGuardOutcome.Rejected;
             } );
 
         // Build three sagas representing distinct generations k=1, k=2, k=3
-        string spotifyJson = """{"isrc":"USRC12345678","trackName":"Test Song","artistName":"Test Artist","url":"https://open.spotify.com/track/abc123"}""";
-        string appleMusicJson = """{"isrc":"USRC12345678","trackName":"Test Song","artistName":"Test Artist","url":"https://music.apple.com/album/1"}""";
-        string tidalJson = """{"isrc":"USRC12345678","trackName":"Test Song","artistName":"Test Artist","url":"https://tidal.com/track/1"}""";
+        string spotifyJson = """{"externalId":"USRC12345678","title":"Test Song","artist":"Test Artist","url":"https://open.spotify.com/track/abc123"}""";
+        string appleMusicJson = """{"externalId":"USRC12345678","title":"Test Song","artist":"Test Artist","url":"https://music.apple.com/album/1"}""";
+        string tidalJson = """{"externalId":"USRC12345678","title":"Test Song","artist":"Test Artist","url":"https://tidal.com/track/1"}""";
 
         LookupSagaState sagaGen1 = new( ) {
             SagaId = TestSagaId,
@@ -2558,9 +2830,11 @@ public class SagaCoordinatorBackgroundServiceTests {
         _ = _sagaManagerMock
             .Setup( s => s.TryClaimFinalizeAsync( It.IsAny<string>( ), "instance-current", It.IsAny<CancellationToken>( ) ) )
             .Returns( ( string _, string _, CancellationToken _ ) => {
-                bool won = !claimHeld;
+                SagaWriteGuardOutcome outcome = claimHeld
+                    ? SagaWriteGuardOutcome.Rejected
+                    : SagaWriteGuardOutcome.Acquired;
                 claimHeld = true;
-                return Task.FromResult( won );
+                return Task.FromResult( outcome );
             } );
 
         using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource( TestContext.CancellationToken );
@@ -2596,7 +2870,7 @@ public class SagaCoordinatorBackgroundServiceTests {
         // Arrange
         SagaCoordinatorBackgroundService service = CreateService( );
 
-        string resultJson = """{"isrc":"USRC12345678","trackName":"Test Song","artistName":"Test Artist","url":"https://open.spotify.com/track/abc123"}""";
+        string resultJson = """{"externalId":"USRC12345678","title":"Test Song","artist":"Test Artist","url":"https://open.spotify.com/track/abc123"}""";
         LookupSagaState partialSaga = new( ) {
             SagaId = TestSagaId,
             LookupKey = TestLookupKey,
@@ -2721,7 +2995,7 @@ public class SagaCoordinatorBackgroundServiceTests {
         // Arrange
         SagaCoordinatorBackgroundService service = CreateService( );
 
-        string resultJson = """{"isrc":"USRC12345678","trackName":"Test Song","artistName":"Test Artist","url":"https://open.spotify.com/track/abc123"}""";
+        string resultJson = """{"externalId":"USRC12345678","title":"Test Song","artist":"Test Artist","url":"https://open.spotify.com/track/abc123"}""";
         LookupSagaState partialSaga = new( ) {
             SagaId = TestSagaId,
             LookupKey = TestLookupKey,
@@ -2818,7 +3092,7 @@ public class SagaCoordinatorBackgroundServiceTests {
         // Arrange
         SagaCoordinatorBackgroundService service = CreateService( );
 
-        string resultJson = """{"isrc":"USRC12345678","trackName":"Test Song","artistName":"Test Artist","url":"https://open.spotify.com/track/abc123"}""";
+        string resultJson = """{"externalId":"USRC12345678","title":"Test Song","artist":"Test Artist","url":"https://open.spotify.com/track/abc123"}""";
         LookupSagaState partialSaga = new( ) {
             SagaId = TestSagaId,
             LookupKey = TestLookupKey,
@@ -2849,7 +3123,7 @@ public class SagaCoordinatorBackgroundServiceTests {
         _ = _sagaManagerMock
             .Setup( s => s.TryAdvanceWriteGenerationAsync(
                 It.IsAny<string>( ), It.IsAny<int>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ) )
-            .ReturnsAsync( true );
+            .ReturnsAsync( SagaWriteGuardOutcome.Acquired );
         _ = _sagaManagerMock
             .Setup( s => s.TrySetPartialResultUriAsync(
                 It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ) )
@@ -2972,7 +3246,7 @@ public class SagaCoordinatorBackgroundServiceTests {
         // The saga is now complete but the successful count (generation) stayed at 1.
         SagaCoordinatorBackgroundService service = CreateService( );
 
-        string spotifyJson = """{"isrc":"USRC12345678","trackName":"Test Song","artistName":"Test Artist","url":"https://open.spotify.com/track/abc123"}""";
+        string spotifyJson = """{"externalId":"USRC12345678","title":"Test Song","artist":"Test Artist","url":"https://open.spotify.com/track/abc123"}""";
         LookupSagaState completedViaFailure = new( ) {
             SagaId = TestSagaId,
             LookupKey = TestLookupKey,
@@ -3309,7 +3583,490 @@ public class SagaCoordinatorBackgroundServiceTests {
 
     #endregion
 
+    #region Completion Channel Filtering Tests
+
+    /// <summary>
+    /// Verifies that <c>complete:*</c> messages published by the deduplicator release (an empty string
+    /// after a failed write, a record AT-URI after a successful one) are ignored. The coordinator
+    /// triggers those releases itself, so acting on them would turn a failing write into a tight loop.
+    /// The saga is deliberately finalizable, so a handler that did act on them would write it.
+    /// </summary>
+    /// <returns>A task that completes when the ignored payloads have been verified.</returns>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task LookupCompletion_WhenPayloadIsNotRateLimitedSentinel_IsIgnored( ) {
+        // Arrange
+        Dictionary<string, Action<RedisChannel, RedisValue>> handlers = CaptureSubscriptionHandlers( );
+        SagaCoordinatorBackgroundService service = CreateService( );
+        string sagaId = ISagaStateManager.GenerateSagaId( TestLookupKey );
+        LookupSagaState completeSaga = CreateCompleteSaga( ) with { SagaId = sagaId };
+
+        _ = _sagaManagerMock.Setup( s => s.GetAsync( sagaId, It.IsAny<CancellationToken>( ) ) )
+            .ReturnsAsync( completeSaga );
+        _ = _sagaManagerMock.Setup( s => s.GetPendingReconciliationAsync(
+                It.IsAny<TimeSpan>( ),
+                It.IsAny<int>( ),
+                It.IsAny<CancellationToken>( )
+            ) )
+            .ReturnsAsync( [] );
+        _ = _atProtoStorageMock.Setup( a => a.StoreMediaLinkResultAsync( It.IsAny<MediaLinkResult>( ), It.IsAny<CancellationToken>( ) ) )
+            .ReturnsAsync( TestRecordUri );
+
+        // Act
+        using CancellationTokenSource cts = new( );
+        _ = service.StartAsync( cts.Token );
+        await Task.Delay( 100, TestContext.CancellationToken );
+
+        Assert.IsTrue( handlers.ContainsKey( "complete:*" ), "Service should have subscribed to complete:*" );
+        RedisChannel channel = RedisChannel.Literal( $"complete:{TestLookupKey}" );
+        handlers["complete:*"]( channel, RedisValue.EmptyString );
+        handlers["complete:*"]( channel, TestRecordUri );
+        await Task.Delay( 250, TestContext.CancellationToken );
+
+        await cts.CancelAsync( );
+        try {
+            await service.StopAsync( CancellationToken.None );
+        } catch (OperationCanceledException) {
+            // Expected
+        }
+
+        // Assert - neither payload loads the saga or reaches the PDS
+        _sagaManagerMock.Verify(
+            s => s.GetAsync( It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never,
+            "Deduplicator release payloads must not trigger saga processing"
+        );
+        _atProtoStorageMock.Verify(
+            a => a.StoreMediaLinkResultAsync( It.IsAny<MediaLinkResult>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never
+        );
+    }
+
+    /// <summary>
+    /// Verifies that the rate-limited sentinel on <c>complete:*</c> still makes the coordinator write a
+    /// partial result and release waiters with its URI. Companion positive control for
+    /// <see cref="LookupCompletion_WhenPayloadIsNotRateLimitedSentinel_IsIgnored"/>.
+    /// </summary>
+    /// <returns>A task that completes when the partial write has been verified.</returns>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task LookupCompletion_WhenPayloadIsRateLimitedSentinel_WritesPartialResult( ) {
+        // Arrange
+        Dictionary<string, Action<RedisChannel, RedisValue>> handlers = CaptureSubscriptionHandlers( );
+        SagaCoordinatorBackgroundService service = CreateService( );
+        string sagaId = ISagaStateManager.GenerateSagaId( TestLookupKey );
+        LookupSagaState completeSaga = CreateCompleteSaga( );
+        LookupSagaState partialSaga = completeSaga with {
+            SagaId = sagaId,
+            IsPartial = true,
+            ProviderStates = new Dictionary<SupportedProviders, ProviderLookupState> {
+                [SupportedProviders.Spotify] = completeSaga.ProviderStates[SupportedProviders.Spotify],
+                [SupportedProviders.AppleMusic] = new(
+                    Provider: SupportedProviders.AppleMusic,
+                    IsComplete: false,
+                    IsSuccess: false,
+                    ResultJson: null,
+                    CompletedAt: null,
+                    ErrorMessage: null
+                )
+            }
+        };
+
+        _ = _sagaManagerMock.Setup( s => s.GetAsync( sagaId, It.IsAny<CancellationToken>( ) ) )
+            .ReturnsAsync( partialSaga );
+        _ = _sagaManagerMock.Setup( s => s.GetPendingReconciliationAsync(
+                It.IsAny<TimeSpan>( ),
+                It.IsAny<int>( ),
+                It.IsAny<CancellationToken>( )
+            ) )
+            .ReturnsAsync( [] );
+        _ = _atProtoStorageMock.Setup( a => a.StoreMediaLinkResultAsync( It.IsAny<MediaLinkResult>( ), It.IsAny<CancellationToken>( ) ) )
+            .ReturnsAsync( TestRecordUri );
+
+        // Act
+        using CancellationTokenSource cts = new( );
+        _ = service.StartAsync( cts.Token );
+        await Task.Delay( 100, TestContext.CancellationToken );
+
+        Assert.IsTrue( handlers.ContainsKey( "complete:*" ), "Service should have subscribed to complete:*" );
+        handlers["complete:*"]( RedisChannel.Literal( $"complete:{TestLookupKey}" ), LookupConstants.RateLimitedSentinel );
+        await Task.Delay( 250, TestContext.CancellationToken );
+
+        await cts.CancelAsync( );
+        try {
+            await service.StopAsync( CancellationToken.None );
+        } catch (OperationCanceledException) {
+            // Expected
+        }
+
+        // Assert - one partial write carrying the provider's data, recorded as partial and announced
+        // to waiters
+        _atProtoStorageMock.Verify(
+            a => a.StoreMediaLinkResultAsync( It.IsAny<MediaLinkResult>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Once
+        );
+        _atProtoStorageMock.Verify(
+            a => a.StoreMediaLinkResultAsync(
+                It.Is<MediaLinkResult>( r =>
+                    r.Results[SupportedProviders.Spotify].ExternalId == "USRC12345678"
+                    && r.Results[SupportedProviders.Spotify].Title == "Test Song"
+                    && r.Results[SupportedProviders.Spotify].Artist == "Test Artist"
+                    && r.Results[SupportedProviders.Spotify].URL == "https://open.spotify.com/track/abc123" ),
+                It.IsAny<CancellationToken>( ) ),
+            Times.Once
+        );
+        _sagaManagerMock.Verify(
+            s => s.TrySetPartialResultUriAsync( sagaId, TestRecordUri, "instance-current", It.IsAny<CancellationToken>( ) ),
+            Times.Once
+        );
+        _sagaManagerMock.Verify(
+            s => s.TryClaimFinalizeAsync( It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never,
+            "An incomplete saga must not be finalized by the rate-limited sentinel"
+        );
+        _deduplicatorMock.Verify(
+            d => d.ReleaseAsync( TestLookupKey, TestRecordUri, It.IsAny<CancellationToken>( ) ),
+            Times.Once
+        );
+    }
+
+    #endregion
+
+    #region Unpersistable Result Tests
+
+    /// <summary>
+    /// Verifies that a terminal result with no usable external id, title, or artist never reaches the
+    /// PDS and discards the saga (refresh review marked unresolved, dedup released with null, saga
+    /// deleted). The finalize claim is never handed back, which would retry the same failure on every
+    /// sweep. Pairs with
+    /// <see cref="WriteResult_Terminal_WhenStoreThrowsArgumentNullException_ReleasesClaimWithoutDeletingSaga"/>,
+    /// where a storable result keeps its saga.
+    /// </summary>
+    /// <param name="externalId">The external id that yields no record key.</param>
+    /// <returns>A task that completes when the terminal cleanup has been verified.</returns>
+    [TestMethod]
+    [DataRow( "" )]
+    [DataRow( "!!!" )]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task WriteResult_Terminal_WhenResultIsUnpersistable_DiscardsSagaWithoutReleasingClaim( string externalId ) {
+        // Arrange
+        SagaCoordinatorBackgroundService service = CreateService( );
+        LookupSagaState completeSaga = CreateUnpersistableSaga( externalId );
+        RefreshReviewEntry refreshContext = new( ) {
+            SourceRecordUri = "at://record/unpersistable",
+            SagaId = completeSaga.SagaId,
+            InstanceToken = completeSaga.InstanceToken,
+            LookupType = completeSaga.LookupType,
+            LookupValue = completeSaga.LookupValue
+        };
+
+        _ = _refreshReviewStoreMock
+            .Setup( store => store.GetPendingForSagaAsync( completeSaga.SagaId, It.IsAny<CancellationToken>( ) ) )
+            .ReturnsAsync( [refreshContext] );
+        _ = _sagaManagerMock
+            .Setup( s => s.TryDeleteAsync( completeSaga.SagaId, "instance-current", It.IsAny<CancellationToken>( ) ) )
+            .ReturnsAsync( true );
+
+        // Act
+        await service.InvokeWriteForTestAsync( completeSaga, terminal: true, TestContext.CancellationToken );
+
+        // Assert - the write is never attempted
+        _atProtoStorageMock.Verify(
+            a => a.StoreMediaLinkResultAsync( It.IsAny<MediaLinkResult>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never
+        );
+
+        // Assert - refresh context preserved for review with the underlying reason
+        _refreshReviewStoreMock.Verify(
+            store => store.MarkUnresolvedAsync(
+                refreshContext,
+                "The combined provider result has no usable external id, title, or artist.",
+                It.IsAny<CancellationToken>( ) ),
+            Times.Once
+        );
+
+        // Assert - waiters released with no result and the saga discarded
+        _deduplicatorMock.Verify(
+            d => d.ReleaseAsync( completeSaga.LookupKey, null, It.IsAny<CancellationToken>( ) ),
+            Times.Once
+        );
+        _sagaManagerMock.Verify(
+            s => s.TryDeleteAsync( completeSaga.SagaId, "instance-current", It.IsAny<CancellationToken>( ) ),
+            Times.Once
+        );
+
+        // Assert - the claim is never handed back and no final URI is recorded
+        _sagaManagerMock.Verify(
+            s => s.TryReleaseFinalizeClaimAsync( It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never,
+            "Releasing the claim would let the polling sweep repeat a write that cannot succeed"
+        );
+        _sagaManagerMock.Verify(
+            s => s.TrySetFinalResultUriAsync( It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never
+        );
+    }
+
+    /// <summary>
+    /// Verifies that an <see cref="ArgumentNullException"/> from the PDS write of a storable result is
+    /// treated as retryable: the finalize claim and dedup lock are released, and the saga is neither
+    /// deleted nor sent for review. An unrelated fault must never discard a valid saga.
+    /// </summary>
+    /// <returns>A task that completes when the retryable outcome has been verified.</returns>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task WriteResult_Terminal_WhenStoreThrowsArgumentNullException_ReleasesClaimWithoutDeletingSaga( ) {
+        // Arrange
+        SagaCoordinatorBackgroundService service = CreateService( );
+        LookupSagaState completeSaga = CreateCompleteSaga( );
+        RefreshReviewEntry refreshContext = new( ) {
+            SourceRecordUri = "at://record/storable",
+            SagaId = completeSaga.SagaId,
+            InstanceToken = completeSaga.InstanceToken,
+            LookupType = completeSaga.LookupType,
+            LookupValue = completeSaga.LookupValue
+        };
+
+        _ = _refreshReviewStoreMock
+            .Setup( store => store.GetPendingForSagaAsync( completeSaga.SagaId, It.IsAny<CancellationToken>( ) ) )
+            .ReturnsAsync( [refreshContext] );
+        _ = _atProtoStorageMock
+            .Setup( a => a.StoreMediaLinkResultAsync( It.IsAny<MediaLinkResult>( ), It.IsAny<CancellationToken>( ) ) )
+            .ThrowsAsync( new ArgumentNullException( "session" ) );
+
+        // Act
+        await service.InvokeWriteForTestAsync( completeSaga, terminal: true, TestContext.CancellationToken );
+
+        // Assert - the write was attempted, then handed back for retry
+        _atProtoStorageMock.Verify(
+            a => a.StoreMediaLinkResultAsync( It.IsAny<MediaLinkResult>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Once
+        );
+        _sagaManagerMock.Verify(
+            s => s.TryReleaseFinalizeClaimAsync( TestSagaId, "instance-current", CancellationToken.None ),
+            Times.Once
+        );
+        _deduplicatorMock.Verify(
+            d => d.ReleaseAsync( completeSaga.LookupKey, null, It.IsAny<CancellationToken>( ) ),
+            Times.Once
+        );
+
+        // Assert - the valid saga and its refresh context survive
+        _sagaManagerMock.Verify(
+            s => s.TryDeleteAsync( It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never,
+            "A fault that is not about the result itself must not discard the saga"
+        );
+        _refreshReviewStoreMock.Verify(
+            store => store.MarkUnresolvedAsync( It.IsAny<RefreshReviewEntry>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never
+        );
+    }
+
+    /// <summary>
+    /// Verifies that a partial result with no usable external id, title, or artist never reaches the
+    /// PDS and keeps the advanced write generation, so the same provider count is not retried. Pairs
+    /// with <see cref="WriteResult_NonTerminal_WhenStoreThrowsArgumentNullException_ResetsGeneration"/>,
+    /// where a storable result does reset it.
+    /// </summary>
+    /// <returns>A task that completes when the retained generation has been verified.</returns>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task WriteResult_NonTerminal_WhenResultIsUnpersistable_DoesNotResetGeneration( ) {
+        // Arrange
+        SagaCoordinatorBackgroundService service = CreateService( );
+        LookupSagaState partialSaga = CreateUnpersistableSaga( ) with { IsPartial = true };
+
+        // Act
+        await service.InvokeWriteForTestAsync( partialSaga, terminal: false, TestContext.CancellationToken );
+
+        // Assert - generation 1 is claimed and retained without attempting the write
+        _sagaManagerMock.Verify(
+            s => s.TryAdvanceWriteGenerationAsync( TestSagaId, 1, "instance-current", It.IsAny<CancellationToken>( ) ),
+            Times.Once
+        );
+        _atProtoStorageMock.Verify(
+            a => a.StoreMediaLinkResultAsync( It.IsAny<MediaLinkResult>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never
+        );
+        _sagaManagerMock.Verify(
+            s => s.TryResetWriteGenerationAsync( It.IsAny<string>( ), It.IsAny<int>( ), It.IsAny<int>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never,
+            "Resetting the generation would retry a partial write that cannot succeed"
+        );
+
+        // Assert - the saga stays in flight: other provider legs may still produce a storable result
+        _deduplicatorMock.Verify(
+            d => d.ReleaseAsync( It.IsAny<string>( ), It.IsAny<string?>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never
+        );
+        _sagaManagerMock.Verify(
+            s => s.TryDeleteAsync( It.IsAny<string>( ), It.IsAny<string>( ), It.IsAny<CancellationToken>( ) ),
+            Times.Never
+        );
+    }
+
+    /// <summary>
+    /// Verifies that an <see cref="ArgumentNullException"/> from the partial PDS write of a storable
+    /// result is not mistaken for an unpersistable result: the generation is reset so the write can be
+    /// retried.
+    /// </summary>
+    /// <returns>A task that completes when the generation reset has been verified.</returns>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task WriteResult_NonTerminal_WhenStoreThrowsArgumentNullException_ResetsGeneration( ) {
+        // Arrange
+        SagaCoordinatorBackgroundService service = CreateService( );
+        LookupSagaState partialSaga = CreateCompleteSaga( ) with { IsPartial = true };
+
+        _ = _atProtoStorageMock
+            .Setup( a => a.StoreMediaLinkResultAsync( It.IsAny<MediaLinkResult>( ), It.IsAny<CancellationToken>( ) ) )
+            .ThrowsAsync( new ArgumentNullException( "session" ) );
+
+        // Act
+        await service.InvokeWriteForTestAsync( partialSaga, terminal: false, TestContext.CancellationToken );
+
+        // Assert
+        _sagaManagerMock.Verify(
+            s => s.TryResetWriteGenerationAsync( TestSagaId, 1, 0, "instance-current", It.IsAny<CancellationToken>( ) ),
+            Times.Once
+        );
+    }
+
+    /// <summary>
+    /// Verifies that a failed deletion during terminal cleanup hands the finalize claim back, so the
+    /// polling sweep can repeat the cleanup instead of leaving the saga pending with its claim held.
+    /// A failure of the release itself is swallowed.
+    /// </summary>
+    /// <param name="releaseFails">Whether releasing the finalize claim also throws.</param>
+    /// <returns>A task that completes when the claim release has been verified.</returns>
+    [TestMethod]
+    [DataRow( false )]
+    [DataRow( true )]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task TerminalCleanup_WhenDeleteFails_ReleasesClaimWithoutThrowing( bool releaseFails ) {
+        // Arrange
+        SagaCoordinatorBackgroundService service = CreateService( );
+        LookupSagaState completeSaga = CreateUnpersistableSaga( );
+
+        _ = _sagaManagerMock
+            .Setup( s => s.TryDeleteAsync( TestSagaId, "instance-current", It.IsAny<CancellationToken>( ) ) )
+            .ThrowsAsync( new InvalidOperationException( "delete failure" ) );
+        if (releaseFails) {
+            _ = _sagaManagerMock
+                .Setup( s => s.TryReleaseFinalizeClaimAsync( TestSagaId, "instance-current", It.IsAny<CancellationToken>( ) ) )
+                .ThrowsAsync( new InvalidOperationException( "release failure" ) );
+        }
+
+        // Act
+        await service.InvokeWriteForTestAsync( completeSaga, terminal: true, TestContext.CancellationToken );
+
+        // Assert
+        _sagaManagerMock.Verify(
+            s => s.TryReleaseFinalizeClaimAsync( TestSagaId, "instance-current", CancellationToken.None ),
+            Times.Once
+        );
+    }
+
+    /// <summary>
+    /// Verifies that cancellation during the terminal deletion propagates, but only after the finalize
+    /// claim is handed back with an uncancelled token.
+    /// </summary>
+    /// <returns>A task that completes when the propagation and claim release have been verified.</returns>
+    [TestMethod]
+    [Timeout( 30000, CooperativeCancellation = true )]
+    public async Task TerminalCleanup_WhenDeleteIsCancelled_ReleasesClaimAndPropagates( ) {
+        // Arrange
+        SagaCoordinatorBackgroundService service = CreateService( );
+        LookupSagaState completeSaga = CreateUnpersistableSaga( );
+        using CancellationTokenSource cts = new( );
+
+        _ = _sagaManagerMock
+            .Setup( s => s.TryDeleteAsync( TestSagaId, "instance-current", It.IsAny<CancellationToken>( ) ) )
+            .Returns( async ( ) => {
+                await cts.CancelAsync( );
+                throw new OperationCanceledException( cts.Token );
+            } );
+
+        // Act
+        _ = await Assert.ThrowsExactlyAsync<OperationCanceledException>(
+            ( ) => service.InvokeWriteForTestAsync( completeSaga, terminal: true, cts.Token ) );
+
+        // Assert
+        _sagaManagerMock.Verify(
+            s => s.TryReleaseFinalizeClaimAsync( TestSagaId, "instance-current", CancellationToken.None ),
+            Times.Once
+        );
+    }
+
+    #endregion
+
     #region Helper Methods
+
+    /// <summary>
+    /// Runs an action and returns the saga lifecycle outcomes it recorded, in order. The counter is
+    /// process-wide and other test classes run in parallel, so only measurements made on the action's
+    /// own async flow are kept.
+    /// </summary>
+    /// <param name="action">The action whose lifecycle outcomes are captured.</param>
+    /// <returns>The outcomes recorded by the action.</returns>
+    private static async Task<List<string>> CaptureLifecycleOutcomesAsync( Func<Task> action ) {
+        AsyncLocal<bool> isActionFlow = new( );
+        List<string> outcomes = [];
+        using MeterListener meterListener = new( );
+        meterListener.InstrumentPublished = ( instrument, listener ) => {
+            if (instrument.Meter.Name == QueueMetrics.MeterName
+                && instrument.Name == "bridgebeats.queue.saga.lifecycle.total") {
+                listener.EnableMeasurementEvents( instrument );
+            }
+        };
+        meterListener.SetMeasurementEventCallback<long>( ( _, _, tags, _ ) => {
+            if (!isActionFlow.Value) {
+                return;
+            }
+            foreach (KeyValuePair<string, object?> tag in tags) {
+                if (tag.Key == QueueMetricTags.Outcome && tag.Value is string outcome) {
+                    outcomes.Add( outcome );
+                }
+            }
+        } );
+        meterListener.Start( );
+
+        isActionFlow.Value = true;
+        await action( );
+        return outcomes;
+    }
+
+    /// <summary>Verifies how many times the service logged a given event id, at any level.</summary>
+    /// <param name="eventId">The log event id to look for.</param>
+    /// <param name="times">The expected number of log entries.</param>
+    private void VerifyLogged( int eventId, Times times ) {
+#pragma warning disable CA1873 // The Moq Verify lambda is an expression to match against, not a logging call that runs
+        _loggerMock.Verify(
+            l => l.Log(
+                It.IsAny<LogLevel>( ),
+                It.Is<EventId>( e => e.Id == eventId ),
+                It.IsAny<It.IsAnyType>( ),
+                It.IsAny<Exception?>( ),
+                It.IsAny<Func<It.IsAnyType, Exception?, string>>( ) ),
+            times );
+#pragma warning restore CA1873
+    }
+
+    /// <summary>
+    /// Records the handlers the service registers with the subscriber mock, keyed by channel or
+    /// pattern text, so tests can deliver Pub/Sub messages directly.
+    /// </summary>
+    /// <returns>A dictionary that fills in as the service subscribes.</returns>
+    private Dictionary<string, Action<RedisChannel, RedisValue>> CaptureSubscriptionHandlers( ) {
+        Dictionary<string, Action<RedisChannel, RedisValue>> handlers = [];
+        _ = _subscriberMock
+            .Setup( s => s.SubscribeAsync( It.IsAny<RedisChannel>( ), It.IsAny<Action<RedisChannel, RedisValue>>( ), It.IsAny<CommandFlags>( ) ) )
+            .Callback<RedisChannel, Action<RedisChannel, RedisValue>, CommandFlags>(
+                ( channel, handler, _ ) => handlers[channel.ToString( )] = handler )
+            .Returns( Task.CompletedTask );
+        return handlers;
+    }
 
     /// <summary>
     /// Builds a service wired to all the mocks, the real combiner, and the enabled-providers set.
@@ -3406,11 +4163,11 @@ public class SagaCoordinatorBackgroundServiceTests {
     private static LookupSagaState CreateCompleteSaga( ) {
         string resultJson = """
         {
-            "isrc": "USRC12345678",
-            "trackName": "Test Song",
-            "artistName": "Test Artist",
-            "albumName": "Test Album",
-            "url": "https://open.spotify.com/track/abc123"
+            "artist": "Test Artist",
+            "title": "Test Song",
+            "externalId": "USRC12345678",
+            "url": "https://open.spotify.com/track/abc123",
+            "isAlbum": false
         }
         """;
 
@@ -3436,6 +4193,23 @@ public class SagaCoordinatorBackgroundServiceTests {
             InitialProvider = SupportedProviders.Spotify,
             RateLimitInfo = null,
             InstanceToken = "instance-current"
+        };
+    }
+
+    /// <summary>
+    /// Builds the <see cref="CreateCompleteSaga"/> fixture with a provider result that has a blank
+    /// title and artist and an unusable external id, so no record key can be derived from it.
+    /// </summary>
+    /// <param name="externalId">The unusable external id; blank by default.</param>
+    /// <returns>A complete saga whose combined result cannot be stored.</returns>
+    private static LookupSagaState CreateUnpersistableSaga( string externalId = "" ) {
+        LookupSagaState completeSaga = CreateCompleteSaga( );
+        return completeSaga with {
+            ProviderStates = new Dictionary<SupportedProviders, ProviderLookupState> {
+                [SupportedProviders.Spotify] = completeSaga.ProviderStates[SupportedProviders.Spotify] with {
+                    ResultJson = $$"""{"externalId":"{{externalId}}","title":"","artist":" ","url":"https://open.spotify.com/track/abc123"}"""
+                }
+            }
         };
     }
 
